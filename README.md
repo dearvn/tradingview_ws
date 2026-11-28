@@ -94,3 +94,28 @@ python examples/analyze.py data/bars_CME_MINI_ES1_5.csv data/ticks_CME_MINI_ES1_
 ```
 
 Indicators live in `tradingview_ws.research` (`ema`, `rsi`, `atr`, `vwap`, `bollinger`, `add_indicators`, `snapshot`) for use in your own scripts.
+
+# Realtime chart UI (React + Lightweight Charts)
+
+```bash
+pip install -r server/requirements.txt
+cd web && npm install && npm run build && cd ..
+uvicorn server.app:app --port 8000          # open http://localhost:8000
+# dev mode with hot reload: (cd web && npm run dev) -> http://localhost:5173
+```
+
+One TradingView connection per symbol/interval is shared by all browser tabs (`server/app.py`). Everything is done on the chart:
+
+| Action | How |
+|---|---|
+| Change symbol | click the symbol, or just start typing a letter |
+| Interval | buttons in the legend (1m … 1M) |
+| Older history | drag the chart left — loads 500 more bars (`request_more_data`) |
+| Indicators | `ƒx` menu: EMA 20/50, VWAP, Bollinger, Volume, RSI pane |
+| Drawings | left toolbar or Alt+H (horizontal), Alt+T (trend), Alt+R (ray), Alt+B (box), Alt+M / Shift+click (measure). Drag handles to edit, Del to delete, right-click for menu. Saved per symbol in the browser |
+| Options | `O` key: option chain (bid/ask, IV, Δ), ATM IV, expected-move band, strike levels on the chart; click a price to open that contract's chart, `←` to go back |
+| Status | Realtime / delayed badge from `update_mode`, TradingView TA rating, session user |
+
+Options data comes from the TradingView options scanner (US equity/ETF options via OPRA, CME/COMEX futures options). With a Premium session, CME futures options stream realtime; OPRA options are delayed 15 min unless your plan includes OPRA realtime.
+
+Protocol notes were cross-checked with [Mathieu2301/Tradingview-API](https://github.com/Mathieu2301/Tradingview-API) (sessionid/sessionid_sign auth, `prodata` server, `request_more_data`, TA scanner).

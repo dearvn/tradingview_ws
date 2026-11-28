@@ -1,5 +1,6 @@
 """TradingView websocket client: realtime quotes and OHLCV bars."""
 
+import bisect
 import json
 import logging
 import os
@@ -23,8 +24,8 @@ from .auth import (
 log = logging.getLogger("tradingview_ws")
 
 _API_URL_ = "https://symbol-search.tradingview.com/symbol_search/"
-_WS_URL_ = "wss://data.tradingview.com/socket.io/websocket"
-_WS_PRO_URL_ = "wss://prodata.tradingview.com/socket.io/websocket"
+_WS_URL_ = "wss://data.tradingview.com/socket.io/websocket?type=chart"
+_WS_PRO_URL_ = "wss://prodata.tradingview.com/socket.io/websocket?type=chart"
 
 _FRAME_RE = re.compile(r"~m~(\d+)~m~")
 
@@ -70,10 +71,13 @@ class TradingViewWs:
         Falls back to env vars TV_SESSIONID / TV_SESSIONID_SIGN.
     username / password: legacy login (used only when no sessionid).
     ws_url:  override websocket server (default: prodata for Pro accounts, data otherwise).
+    user:    pre-fetched result of get_user_from_session() - skips the login request
+             (useful when opening many streams, e.g. the web server).
     """
 
     def __init__(self, ticker, market, username=None, password=None,
-                 session_id=None, session_sign=None, ws_url=None, reconnect=True):
+                 session_id=None, session_sign=None, ws_url=None, reconnect=True,
+                 user=None):
         self.ticker = ticker.upper()
         self.market = market
         self.username = username
@@ -83,11 +87,22 @@ class TradingViewWs:
         self.reconnect = reconnect
         self._api_url = _API_URL_
         self._ws_url_override = ws_url
-        self.user = None
-        self.token = self.refresh_token()
+        self.user = user
+        self.token = user["auth_token"] if user else self.refresh_token()
         self.datas = []
         self.quote = {}
         self.symbol_id = None
+        self._stopped = False
+        self._ws = None
+
+    def stop(self):
+        """Stop a running realtime_* loop (safe to call from another thread)."""
+        self._stopped = True
+        if self._ws is not None:
+            try:
+                self._ws.close()
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ auth
     def refresh_token(self):
@@ -158,10 +173,12 @@ class TradingViewWs:
     def _run(self, setup, handle, callback):
         """Connect, subscribe, dispatch messages; reconnect with backoff on drop."""
         backoff = 1
-        while True:
+        self._stopped = False
+        while not self._stopped:
             ws = None
             try:
                 ws = self._connect()
+                self._ws = ws
                 setup(ws)
                 backoff = 1
                 while True:
@@ -184,6 +201,8 @@ class TradingViewWs:
             except KeyboardInterrupt:
                 break
             except (WebSocketException, OSError, TradingViewAuthError) as e:
+                if self._stopped:
+                    break
                 if not self.reconnect:
                     raise
                 log.warning("Connection lost (%s), reconnecting in %ss", e, backoff)
@@ -194,6 +213,7 @@ class TradingViewWs:
                 except Exception as err:  # keep old token, retry next round
                     log.warning("Token refresh failed: %s", err)
             finally:
+                self._ws = None
                 if ws is not None:
                     try:
                         ws.close()
@@ -244,11 +264,20 @@ class TradingViewWs:
                 self.datas[-1] = bar
             elif not self.datas or self.datas[-1]["datetime"] < bar["datetime"]:
                 self.datas.append(bar)
-            else:  # history backfill / out of order
-                for i in range(len(self.datas) - 1, -1, -1):
-                    if self.datas[i]["datetime"] == bar["datetime"]:
-                        self.datas[i] = bar
-                        break
+            else:  # older history (request_more_data) or out of order
+                times = [d["datetime"] for d in self.datas]
+                i = bisect.bisect_left(times, bar["datetime"])
+                if i < len(times) and times[i] == bar["datetime"]:
+                    self.datas[i] = bar
+                else:
+                    self.datas.insert(i, bar)
+
+    def fetch_more(self, count=500):
+        """Load ``count`` older bars into the running bar chart (thread-safe enough:
+        a single ws.send). The result arrives through the normal callback."""
+        ws, cs = self._ws, getattr(self, "_chart_session", None)
+        if ws is not None and cs:
+            self.send_message(ws, "request_more_data", [cs, "s1", int(count)])
 
     def realtime_bar_chart(self, interval, total_candle, callback):
         """callback(list_of_bars) on history load and on every bar update.
@@ -259,6 +288,7 @@ class TradingViewWs:
 
         def setup(ws):
             chart_session = generate_session("cs_")
+            self._chart_session = chart_session
             self.datas = []  # resync full history after reconnect
             self.send_message(ws, "chart_create_session", [chart_session, ""])
             self.send_message(ws, "switch_timezone", [chart_session, "Etc/UTC"])

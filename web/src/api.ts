@@ -17,30 +17,64 @@ export type OptionSide = {
 };
 export type ChainRow = { expiration: number; root: string; strike: number; call?: OptionSide; put?: OptionSide };
 
-export type AlertOp = "cross" | "above" | "below";
+export type AlertOp = "cross" | "above" | "below" | "exit";
+export type AlertKind = "price" | "range" | "trend" | "ema_cross";
+export type TrendLine = { t1: number; p1: number; t2: number; p2: number; extend: boolean };
 export type Alert = {
-  id: string; symbol: string; price: number; op: AlertOp; note: string; repeat: boolean;
-  active: boolean; created: number; triggered_at: number | null; trigger_count: number;
+  id: string; symbol: string; kind: AlertKind; price: number; price2?: number; op: AlertOp; note: string;
+  repeat: boolean; active: boolean; created: number; triggered_at: number | null; trigger_count: number;
+  line?: TrendLine; interval?: string; fast?: number; slow?: number; direction?: "up" | "down" | "any";
+  drawing_id?: string | null;
+};
+export type AlertCreate = Partial<Omit<Alert, "id" | "created" | "triggered_at" | "trigger_count" | "active">> & { symbol: string };
+export type IVHistory = { points: { ts: number; price: number; iv: number; em: number; dte: number; label: string }[]; rank: number | null; percentile: number | null };
+export type Health = {
+  uptime: number; session: { ok: boolean; error: string | null };
+  hubs: { key: string; state: string; detail: string; subscribers: number; last_data_age: number | null }[];
+  iv_history: { tracked: string[]; last_run: number | null; error: string | null }; clients: number;
 };
 export type EM = { expiration: number; dte: number; atm_strike: number; atm_iv: number; em: number; label: string };
 
-export type Session = { logged_in: boolean; username?: string; pro_plan?: string; error?: string };
+export type Session = { logged_in: boolean; username?: string; pro_plan?: string; is_pro?: boolean; error?: string; warning?: string | null };
 
-type Msg =
+/** Secrets are never sent back: only masked hints ("abcd…wxyz") and status. */
+export type Settings = {
+  tradingview: Session & { configured: boolean; sessionid: string | null; has_sign: boolean };
+  notify: {
+    telegram: { configured: boolean; bot_token: string | null; chat_id: string | null };
+    discord: { configured: boolean; webhook: string | null };
+  };
+  storage: "keychain" | "credential_manager" | "secret_service" | "file";
+  data_dir: string;
+};
+export type NotifyPatch = { telegram_bot_token?: string; telegram_chat_id?: string; discord_webhook_url?: string };
+
+export type StreamState = "connecting" | "connected" | "reconnecting" | "auth_error" | "stopped";
+export type Msg =
   | { type: "history" | "bar"; key: string; bars: Bar[] }
   | { type: "quote"; key: string; quote: Quote }
+  | { type: "status"; key: string; state: StreamState; detail: string }
   | { type: "error"; key: string; message: string };
 
 /** Server-wide events (not tied to a subscription). */
 export type ServerEvent =
   | { type: "alerts"; symbol: string; alerts: Alert[] }
-  | { type: "alert_fired"; alert: Alert; price: number; text: string };
+  | { type: "alert_fired"; alert: Alert; price: number; text: string }
+  | { type: "drawings"; symbol: string; drawings: unknown[]; client: string };
+
+/** Fired when the server answers 401 (no/expired per-launch token cookie). */
+export const authEvents = new EventTarget();
 
 type Handler = (m: Msg) => void;
 
 async function getJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(url, init);
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  const r = await fetch(url, { credentials: "same-origin", ...init });
+  if (r.status === 401) authEvents.dispatchEvent(new Event("unauthorized"));
+  if (!r.ok) {
+    let msg = await r.text();
+    try { msg = JSON.parse(msg).detail ?? msg; } catch { /* plain text */ }
+    throw new Error(msg);
+  }
   return r.json();
 }
 const send = <T,>(method: string, url: string, body?: unknown) =>
@@ -60,11 +94,22 @@ export const api = {
     getJson<{ underlying: string; price: number; moves: EM[] }>(
       `/api/options/em?symbol=${encodeURIComponent(symbol)}&price=${price}`),
   alerts: (symbol = "") => getJson<Alert[]>(`/api/alerts?symbol=${encodeURIComponent(symbol)}`),
-  createAlert: (a: { symbol: string; price: number; op?: AlertOp; note?: string; repeat?: boolean }) =>
-    send<Alert>("POST", "/api/alerts", a),
-  updateAlert: (id: string, patch: Partial<Pick<Alert, "price" | "op" | "note" | "repeat" | "active">>) =>
+  createAlert: (a: AlertCreate) => send<Alert>("POST", "/api/alerts", a),
+  updateAlert: (id: string, patch: Partial<Pick<Alert, "price" | "price2" | "op" | "note" | "repeat" | "active" | "line" | "direction">>) =>
     send<Alert>("PATCH", `/api/alerts/${id}`, patch),
   deleteAlert: (id: string) => send<{ ok: boolean }>("DELETE", `/api/alerts/${id}`),
+  auth: () => getJson<{ required: boolean; ok: boolean }>("/api/auth"),
+  login: (token: string) => send<{ ok: boolean }>("POST", "/api/login", { token }),
+  health: () => getJson<Health>("/api/health"),
+  refreshSession: () => send<Session>("POST", "/api/session/refresh"),
+  settings: () => getJson<Settings>("/api/settings"),
+  saveSession: (sessionid: string, sessionid_sign: string) => send<Settings>("PUT", "/api/settings/session", { sessionid, sessionid_sign }),
+  removeSession: () => send<Settings>("DELETE", "/api/settings/session"),
+  saveNotify: (p: NotifyPatch) => send<Settings>("PUT", "/api/settings/notify", p),
+  drawings: (symbol: string) => getJson<{ drawings: unknown[]; updated: number | null }>(`/api/drawings?symbol=${encodeURIComponent(symbol)}`),
+  saveDrawings: (symbol: string, drawings: unknown[], client: string) =>
+    send<{ ok: boolean }>("PUT", `/api/drawings?symbol=${encodeURIComponent(symbol)}`, { drawings, client }),
+  ivHistory: (symbol: string, days = 30) => getJson<IVHistory>(`/api/options/iv_history?symbol=${encodeURIComponent(symbol)}&days=${days}`),
   notify: () => getJson<{ telegram: boolean; discord: boolean }>("/api/notify"),
   notifyTest: () => send<{ telegram: boolean; discord: boolean }>("POST", "/api/notify/test"),
   chain: (symbol: string, expiration: number, price?: number, widthPct = 5) =>
@@ -97,9 +142,10 @@ class Stream {
       if (m.key) this.subs.get(m.key)?.handlers.forEach((h) => h(m as Msg));
       else this.eventHandlers.forEach((h) => h(m as ServerEvent));
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       this.setStatus(false);
       this.ws = null;
+      if (e.code === 4401 || e.code === 4403) { authEvents.dispatchEvent(new Event("unauthorized")); return; }
       setTimeout(() => this.connect(), 1500);
     };
   }
@@ -115,8 +161,10 @@ class Stream {
     return () => { this.eventHandlers.delete(h); };
   }
 
+  /** Calls `h` now with the current state (a remounted UI must not assume "disconnected"), then on every change. */
   onStatus(h: (s: boolean) => void) {
     this.statusHandlers.add(h);
+    h(this.connected);
     return () => { this.statusHandlers.delete(h); };
   }
 
@@ -127,6 +175,11 @@ class Stream {
   /** Ask the server for `count` older bars of a bars subscription. */
   more(key: string, count = 500) {
     this.send({ op: "more", key, count });
+  }
+
+  /** Reconnect after login. */
+  restart() {
+    if (this.ws) this.ws.close(); else this.connect();
   }
 
   subscribe(key: string, payload: object, h: Handler) {
@@ -151,3 +204,11 @@ class Stream {
 }
 
 export const stream = new Stream();
+
+/** The launcher opens `/#t=<token>`: exchange it for the HttpOnly cookie and scrub it from the URL/history. */
+export async function loginFromUrl(): Promise<boolean> {
+  const m = /(?:^#|&)t=([^&]+)/.exec(location.hash);
+  if (!m) return false;
+  history.replaceState(null, "", location.pathname + location.search);
+  try { await api.login(decodeURIComponent(m[1])); return true; } catch { return false; }
+}

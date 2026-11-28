@@ -7,6 +7,7 @@ import os
 import random
 import re
 import string
+import threading
 import time
 
 import requests
@@ -95,10 +96,23 @@ class TradingViewWs:
         self.symbol_id = None
         self._stopped = False
         self._ws = None
+        self._stop_evt = threading.Event()
+        # on_status(state, detail): "connecting" | "connected" | "reconnecting" | "auth_error" | "stopped"
+        self.on_status = None
+        self.status = "idle"
+
+    def _set_status(self, state, detail=""):
+        self.status = state
+        if self.on_status:
+            try:
+                self.on_status(state, detail)
+            except Exception:
+                log.exception("on_status callback failed")
 
     def stop(self):
         """Stop a running realtime_* loop (safe to call from another thread)."""
         self._stopped = True
+        self._stop_evt.set()
         if self._ws is not None:
             try:
                 self._ws.close()
@@ -106,6 +120,17 @@ class TradingViewWs:
                 pass
 
     # ------------------------------------------------------------------ auth
+    def reauth(self, session_id=None, session_sign=None, user=None):
+        """Swap credentials on a running stream (thread-safe enough: the reconnect loop picks them up)."""
+        self.session_id, self.session_sign, self.user = session_id, session_sign, user
+        self.token = user["auth_token"] if user else UNAUTHORIZED_TOKEN
+        ws = self._ws
+        if ws is not None:  # drop the socket -> _run reconnects with the new token
+            try:
+                ws.close()
+            except Exception:
+                pass
+
     def refresh_token(self):
         if self.session_id:
             self.user = get_user_from_session(self.session_id, self.session_sign)
@@ -175,6 +200,8 @@ class TradingViewWs:
         """Connect, subscribe, dispatch messages; reconnect with backoff on drop."""
         backoff = 1
         self._stopped = False
+        self._stop_evt.clear()
+        self._set_status("connecting")
         while not self._stopped:
             ws = None
             try:
@@ -182,6 +209,7 @@ class TradingViewWs:
                 self._ws = ws
                 setup(ws)
                 backoff = 1
+                self._set_status("connected")
                 while True:
                     raw = ws.recv()
                     if not raw:
@@ -207,12 +235,15 @@ class TradingViewWs:
                 if not self.reconnect:
                     raise
                 log.warning("Connection lost (%s), reconnecting in %ss", e, backoff)
-                time.sleep(backoff)
+                self._set_status("reconnecting", f"{e} - thử lại sau {backoff}s")
+                if self._stop_evt.wait(backoff):
+                    break
                 backoff = min(backoff * 2, 60)
                 try:
                     self.refresh_token()  # auth_token is a short-lived JWT
                 except Exception as err:  # keep old token, retry next round
                     log.warning("Token refresh failed: %s", err)
+                    self._set_status("auth_error", str(err))
             finally:
                 self._ws = None
                 if ws is not None:
@@ -220,6 +251,7 @@ class TradingViewWs:
                         ws.close()
                     except Exception:
                         pass
+        self._set_status("stopped")
 
     # ----------------------------------------------------------------- quote
     def realtime_quote(self, callback, fields=None):

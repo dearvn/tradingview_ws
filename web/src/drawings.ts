@@ -72,27 +72,27 @@ function distToSegment(px: number, py: number, x1: number, y1: number, x2: numbe
 
 export type Hit = { id: string; handle: "a" | "b" | "body" };
 
-export function hitTest(ds: Drawing[], c: Coords, px: number, py: number, width: number): Hit | null {
+export function hitTest(ds: Drawing[], c: Coords, px: number, py: number, width: number, tol = 1): Hit | null {
   for (let i = ds.length - 1; i >= 0; i--) {
     const d = ds[i];
     if (d.kind === "hline") {
       const y = c.y(d.price);
-      if (y !== null && Math.abs(y - py) < 6) return { id: d.id, handle: "body" };
+      if (y !== null && Math.abs(y - py) < 6 * tol) return { id: d.id, handle: "body" };
       continue;
     }
     const ax = c.x(d.a.time), ay = c.y(d.a.price), bx = c.x(d.b.time), by = c.y(d.b.price);
     if (ax === null || ay === null || bx === null || by === null) continue;
-    if (Math.hypot(px - ax, py - ay) < 7) return { id: d.id, handle: "a" };
-    if (Math.hypot(px - bx, py - by) < 7) return { id: d.id, handle: "b" };
+    if (Math.hypot(px - ax, py - ay) < 7 * tol) return { id: d.id, handle: "a" };
+    if (Math.hypot(px - bx, py - by) < 7 * tol) return { id: d.id, handle: "b" };
     if (d.kind === "trend") {
       let ex = bx, ey = by;
       if (d.extend && bx !== ax) {
         ex = width; ey = ay + ((by - ay) * (width - ax)) / (bx - ax);
       }
-      if (distToSegment(px, py, ax, ay, ex, ey) < 6) return { id: d.id, handle: "body" };
+      if (distToSegment(px, py, ax, ay, ex, ey) < 6 * tol) return { id: d.id, handle: "body" };
     } else {
-      const inX = px >= Math.min(ax, bx) - 4 && px <= Math.max(ax, bx) + 4;
-      const inY = py >= Math.min(ay, by) - 4 && py <= Math.max(ay, by) + 4;
+      const inX = px >= Math.min(ax, bx) - 4 * tol && px <= Math.max(ax, bx) + 4 * tol;
+      const inY = py >= Math.min(ay, by) - 4 * tol && py <= Math.max(ay, by) + 4 * tol;
       if (inX && inY) return { id: d.id, handle: "body" };
     }
   }

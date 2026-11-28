@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TradingViewWS</title>
+  <style>
+    :root { color-scheme: dark; }
+    html, body { margin: 0; height: 100%; background: #131722; color: #d1d4dc;
+      font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    main { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 0 24px; text-align: center; }
+    .spin { width: 28px; height: 28px; border: 3px solid #2a2e39; border-top-color: #2962ff; border-radius: 50%; animation: s 0.9s linear infinite; }
+    @keyframes s { to { transform: rotate(360deg); } }
+    h1 { margin: 0; font-size: 18px; font-weight: 600; }
+    .muted { color: #787b86; font-size: 12px; max-width: 520px; line-height: 1.5; }
+    .err { color: #ff6b78; max-width: 560px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="spin" id="spin"></div>
+    <h1>TradingViewWS</h1>
+    <div id="msg">Starting the local chart server…</div>
+    <p class="muted" id="hint">The first start after installing can take a few seconds while the system checks the app.</p>
+    <p class="muted">Research tool, not affiliated with TradingView. Runs only on this computer with your own account. Use at your own risk.</p>
+  </main>
+  <script>
+    window.showError = function (text) {
+      document.getElementById("spin").style.display = "none";
+      document.getElementById("hint").style.display = "none";
+      var m = document.getElementById("msg");
+      m.className = "err";
+      m.textContent = text;
+    };
+  </script>
+</body>
+</html>

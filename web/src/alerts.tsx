@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, stream, type Alert, type AlertOp } from "./api";
+import { api, stream, type Alert, type AlertCreate, type AlertOp } from "./api";
+import { t } from "./i18n";
+
+type TauriInternals = { invoke: (cmd: string, args?: object) => Promise<unknown> };
+const tauri = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
+/** Running inside the desktop app (Tauri webview). */
+export const isDesktop = !!tauri;
+
+/** OS notification: native via the desktop shell, else the browser Notification API. */
+function systemNotify(title: string, body: string) {
+  if (tauri) { tauri.invoke("plugin:notification|notify", { options: { title, body } }).catch(() => {}); return; }
+  if ("Notification" in window && Notification.permission === "granted") new Notification(title, { body });
+}
 
 export type Toast = { id: number; text: string; symbol?: string; kind: "alert" | "info" | "error"; action?: { label: string; run: () => void } };
 
@@ -24,7 +36,7 @@ function beep() {
 
 export function requestNotifyPermission() {
   try {
-    if ("Notification" in window && Notification.permission === "default") Notification.requestPermission();
+    if (!isDesktop && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
   } catch { /* ignore */ }
 }
 
@@ -49,33 +61,32 @@ export function useAlerts() {
         beep();
         toast({ text: e.text, symbol: e.alert.symbol, kind: "alert" }, 15000);
         try {
-          if ("Notification" in window && Notification.permission === "granted" && document.hidden)
-            new Notification("TV Realtime alert", { body: e.text });
+          if (document.hidden || (isDesktop && !document.hasFocus())) systemNotify("TradingViewWS alert", e.text);
         } catch { /* ignore */ }
       }
     });
   }, [toast]);
 
-  const create = useCallback(async (symbol: string, price: number, op: AlertOp = "cross") => {
+  const create = useCallback(async (spec: AlertCreate) => {
     requestNotifyPermission();
     try {
-      const a = await api.createAlert({ symbol, price, op });
+      const a = await api.createAlert(spec);
       setAlerts((all) => (all.some((x) => x.id === a.id) ? all : [...all, a]));
       return a;
     } catch (e) {
-      toast({ text: `Không tạo được cảnh báo: ${e}`, kind: "error" });
+      toast({ text: t("Could not create alert: {e}", { e: String(e) }), kind: "error" });
       return null;
     }
   }, [toast]);
 
   const update = useCallback(async (id: string, patch: Parameters<typeof api.updateAlert>[1]) => {
     setAlerts((all) => all.map((a) => (a.id === id ? { ...a, ...patch } : a)));
-    try { await api.updateAlert(id, patch); } catch (e) { toast({ text: `Lỗi: ${e}`, kind: "error" }); }
+    try { await api.updateAlert(id, patch); } catch (e) { toast({ text: t("Error: {e}", { e: String(e) }), kind: "error" }); }
   }, [toast]);
 
   const remove = useCallback(async (id: string) => {
     setAlerts((all) => all.filter((a) => a.id !== id));
-    try { await api.deleteAlert(id); } catch (e) { toast({ text: `Lỗi: ${e}`, kind: "error" }); }
+    try { await api.deleteAlert(id); } catch (e) { toast({ text: t("Error: {e}", { e: String(e) }), kind: "error" }); }
   }, [toast]);
 
   return { alerts, toasts, toast, dismiss, create, update, remove };
@@ -83,10 +94,10 @@ export function useAlerts() {
 
 export type AlertsState = ReturnType<typeof useAlerts>;
 
-const OP_LABEL: Record<AlertOp, string> = { cross: "Cắt qua", above: "Vượt lên ≥", below: "Xuống dưới ≤" };
+const OP_LABEL: Partial<Record<AlertOp, string>> = { cross: "Crosses", above: "Rises above ≥", below: "Falls below ≤" };
 
-export function AlertsPanel({ s, symbol, decimals, onSymbol, onClose }: {
-  s: AlertsState; symbol: string; decimals: number; onSymbol: (sym: string) => void; onClose: () => void;
+export function AlertsPanel({ s, symbol, decimals, onSymbol, onClose, onSettings }: {
+  s: AlertsState; symbol: string; decimals: number; onSymbol: (sym: string) => void; onClose: () => void; onSettings: () => void;
 }) {
   const [channels, setChannels] = useState<{ telegram: boolean; discord: boolean } | null>(null);
   useEffect(() => { api.notify().then(setChannels).catch(() => {}); }, []);
@@ -96,45 +107,58 @@ export function AlertsPanel({ s, symbol, decimals, onSymbol, onClose }: {
   return (
     <div className="panel alerts-panel" onMouseDown={(e) => e.stopPropagation()}>
       <div className="panel-head">
-        <b>Cảnh báo</b>
-        <span className="muted">{s.alerts.filter((a) => a.active).length} đang chạy · chạy trên server</span>
-        <button className="icon" onClick={onClose} title="Đóng">✕</button>
+        <b>{t("Alerts")}</b>
+        <span className="muted">{t("{n} active · runs on the server", { n: s.alerts.filter((a) => a.active).length })}</span>
+        <button className="icon" onClick={onClose} title={t("Close")}>✕</button>
       </div>
       {!s.alerts.length && (
         <div className="empty">
-          Chưa có cảnh báo. Nhấn <kbd>Alt</kbd>+<kbd>A</kbd> trên chart, hoặc chuột phải → <b>Đặt cảnh báo</b>.
+          {t("No alerts yet. Press")} <kbd>Alt</kbd>+<kbd>A</kbd> {t("on the chart, or right-click →")} <b>{t("Set alert")}</b>.
         </div>
       )}
       <div className="alert-list">
         {sorted.map((a) => (
           <div key={a.id} className={`alert-row ${a.active ? "" : "off"}`}>
-            <button className="sym-link" onClick={() => onSymbol(a.symbol)} title="Mở chart">{a.symbol}</button>
-            <select value={a.op} onChange={(e) => s.update(a.id, { op: e.target.value as AlertOp })}>
-              {(Object.keys(OP_LABEL) as AlertOp[]).map((o) => <option key={o} value={o}>{OP_LABEL[o]}</option>)}
-            </select>
-            <input className="num" type="number" step="any" defaultValue={a.price.toFixed(decimals)} key={a.price}
-              onBlur={(e) => { const v = parseFloat(e.target.value); if (!isNaN(v) && v !== a.price) s.update(a.id, { price: v }); }}
-              onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
-            <input className="note" placeholder="Ghi chú" defaultValue={a.note} key={a.id + a.note}
+            <button className="sym-link" onClick={() => onSymbol(a.symbol)} title={t("Open chart")}>{a.symbol}</button>
+            {a.kind === "price" ? <>
+              <select value={a.op} onChange={(e) => s.update(a.id, { op: e.target.value as AlertOp })}>
+                {(Object.keys(OP_LABEL) as AlertOp[]).map((o) => <option key={o} value={o}>{t(OP_LABEL[o]!)}</option>)}
+              </select>
+              <input className="num" type="number" step="any" defaultValue={a.price.toFixed(decimals)} key={a.price}
+                onBlur={(e) => { const v = parseFloat(e.target.value); if (!isNaN(v) && v !== a.price) s.update(a.id, { price: v }); }}
+                onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
+            </> : a.kind === "ema_cross" ? <>
+              <select value={a.direction} onChange={(e) => s.update(a.id, { direction: e.target.value as "up" | "down" | "any" })}>
+                <option value="any">{t("EMA cross (either way)")}</option><option value="up">{t("EMA cross up")}</option><option value="down">{t("EMA cross down")}</option>
+              </select>
+              <span className="muted small">{a.fast}×{a.slow} · {a.interval}{/^\d+$/.test(a.interval ?? "") ? "m" : ""}</span>
+            </> : a.kind === "range" ? <>
+              <span className="kind">{t("Exits range")}</span>
+              <span className="muted small">{Math.min(a.price, a.price2!).toFixed(decimals)} – {Math.max(a.price, a.price2!).toFixed(decimals)}</span>
+            </> : <>
+              <span className="kind">{t("Crosses trend line")}</span>
+              <span className="muted small">{a.line?.extend ? "ray" : t("segment")}</span>
+            </>}
+            <input className="note" placeholder={t("Note")} defaultValue={a.note} key={a.id + a.note}
               onBlur={(e) => e.target.value !== a.note && s.update(a.id, { note: e.target.value })}
               onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
-            <label className="tiny" title="Lặp lại (tối đa 1 lần/phút)">
+            <label className="tiny" title={t("Repeat (at most once per minute)")}>
               <input type="checkbox" checked={a.repeat} onChange={() => s.update(a.id, { repeat: !a.repeat })} />↻
             </label>
             <button className={a.active ? "pill on" : "pill"} onClick={() => s.update(a.id, { active: !a.active })}
-              title={a.active ? "Đang chạy — click để tắt" : a.triggered_at ? `Đã kích hoạt ${new Date(a.triggered_at * 1000).toLocaleTimeString()}` : "Đang tắt"}>
+              title={a.active ? t("Active — click to disable") : a.triggered_at ? t("Triggered {time}", { time: new Date(a.triggered_at * 1000).toLocaleTimeString() }) : t("Disabled")}>
               {a.active ? "ON" : a.triggered_at ? "✓" : "OFF"}
             </button>
-            <button className="icon" onClick={() => s.remove(a.id)} title="Xóa">✕</button>
+            <button className="icon" onClick={() => s.remove(a.id)} title={t("Delete")}>✕</button>
           </div>
         ))}
       </div>
       <div className="panel-row small muted">
-        Gửi tới: trình duyệt
+        {t("Send to: browser")}
         {channels?.telegram && " · Telegram"}{channels?.discord && " · Discord"}
-        {channels && !channels.telegram && !channels.discord && " (thêm TELEGRAM_BOT_TOKEN/CHAT_ID hoặc DISCORD_WEBHOOK_URL vào .env)"}
+        {channels && !channels.telegram && !channels.discord && <button className="chip" onClick={onSettings}>{t("+ Telegram / Discord")}</button>}
         {channels && (channels.telegram || channels.discord) && (
-          <button className="chip" onClick={() => api.notifyTest().then(() => s.toast({ text: "Đã gửi tin thử", kind: "info" }))}>Gửi thử</button>
+          <button className="chip" onClick={() => api.notifyTest().then(() => s.toast({ text: t("Test message sent"), kind: "info" }))}>{t("Send test")}</button>
         )}
       </div>
     </div>
@@ -144,12 +168,12 @@ export function AlertsPanel({ s, symbol, decimals, onSymbol, onClose }: {
 export function Toasts({ s, onSymbol }: { s: AlertsState; onSymbol: (sym: string) => void }) {
   return (
     <div className="toasts" aria-live="polite">
-      {s.toasts.map((t) => (
-        <div key={t.id} className={`toast ${t.kind}`}>
-          <span className="toast-text">{t.text}</span>
-          {t.symbol && <button className="chip" onClick={() => { onSymbol(t.symbol!); s.dismiss(t.id); }}>Mở</button>}
-          {t.action && <button className="chip" onClick={() => { t.action!.run(); s.dismiss(t.id); }}>{t.action.label}</button>}
-          <button className="icon" onClick={() => s.dismiss(t.id)}>✕</button>
+      {s.toasts.map((ts) => (
+        <div key={ts.id} className={`toast ${ts.kind}`}>
+          <span className="toast-text">{ts.text}</span>
+          {ts.symbol && <button className="chip" onClick={() => { onSymbol(ts.symbol!); s.dismiss(ts.id); }}>{t("Open")}</button>}
+          {ts.action && <button className="chip" onClick={() => { ts.action!.run(); s.dismiss(ts.id); }}>{ts.action.label}</button>}
+          <button className="icon" onClick={() => s.dismiss(ts.id)}>✕</button>
         </div>
       ))}
     </div>

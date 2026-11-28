@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type SearchItem } from "./api";
 import { load } from "./storage";
+import { t } from "./i18n";
 
 const it = (id: string, description: string, type: string, exchange: string): SearchItem => ({ id, description, type, exchange });
 const POPULAR: SearchItem[] = [
@@ -39,7 +40,7 @@ const POPULAR: SearchItem[] = [
 ];
 
 const TYPES = [
-  ["", "Tất cả"], ["futures", "Futures"], ["stock", "Stock"], ["crypto", "Crypto"],
+  ["", "All"], ["futures", "Futures"], ["stock", "Stock"], ["crypto", "Crypto"],
   ["forex", "Forex"], ["index", "Index"], ["cfd", "CFD"],
 ] as const;
 
@@ -88,7 +89,7 @@ export function SymbolSearch({ initial, onPick, onClose }: {
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div className="modal search" onMouseDown={(e) => e.stopPropagation()}>
         <input ref={input} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={onKey}
-          placeholder='Tìm mã: ES, NQ, AAPL, BTCUSDT hoặc nhập id "CME_MINI:ES1!"' />
+          placeholder={t('Search: ES, NQ, AAPL, BTCUSDT or an id like "CME_MINI:ES1!"')} />
         <div className="chips">
           {TYPES.map(([v, label]) => (
             <button key={v} className={type === v ? "chip on" : "chip"}
@@ -96,8 +97,8 @@ export function SymbolSearch({ initial, onPick, onClose }: {
           ))}
         </div>
         {err && <div className="err">{err}</div>}
-        {empty && <div className="section">{type ? `Phổ biến · ${TYPES.find((t) => t[0] === type)?.[1]} — gõ để tìm thêm` : recent.length ? "Gần đây · Phổ biến" : "Phổ biến"}</div>}
-        {!empty && !items.length && !err && <div className="section">Không tìm thấy “{q}”</div>}
+        {empty && <div className="section">{type ? t("Popular · {type} — type to search more", { type: t(TYPES.find((x) => x[0] === type)?.[1] ?? "") }) : recent.length ? t("Recent · Popular") : t("Popular")}</div>}
+        {!empty && !items.length && !err && <div className="section">{t("No results for “{q}”", { q })}</div>}
         <ul>
           {shown.map((it, i) => (
             <li key={it.id + i} className={i === active ? "active" : ""} onMouseEnter={() => setActive(i)}

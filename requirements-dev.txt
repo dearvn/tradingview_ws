@@ -1,0 +1,4 @@
+-r server/requirements.txt
+pytest
+playwright
+httpx

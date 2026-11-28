@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type ChainRow, type EM } from "./api";
+import { api, type AlertCreate, type ChainRow, type EM, type IVHistory } from "./api";
 import { expectedMove } from "./indicators";
+import { t } from "./i18n";
 
 export const expDate = (e: number) => {
   const s = String(e);
@@ -58,7 +59,7 @@ export function useOptions(symbol: string, enabled: boolean, price: number | und
       setUnderlying(r.underlying);
       const future = r.expirations.filter((e) => dte(e.expiration) > 0);
       setExps(future);
-      if (!future.length) setError("Không có options cho mã này");
+      if (!future.length) setError(t("No options for this symbol"));
       else setExp(future[0].expiration);
     }).catch((e) => alive && setError(String(e)));
     return () => { alive = false; };
@@ -107,9 +108,18 @@ function avg(a?: number | null, b?: number | null) {
 const n = (v: number | null | undefined, d = 2) => (v === null || v === undefined ? "–" : v.toFixed(d));
 const pct = (v: number | null | undefined) => (v === null || v === undefined ? "–" : (v * 100).toFixed(1) + "%");
 
-export function OptionsPanel({ o, price, onPickContract, onClose }: {
-  o: OptionsState; price?: number; onPickContract: (symbol: string) => void; onClose: () => void;
+export function OptionsPanel({ o, price, symbol, moves, anchor, onPickContract, onClose, onCreateAlert }: {
+  o: OptionsState; price?: number; symbol: string; moves: EM[]; anchor: number | null;
+  onPickContract: (symbol: string) => void; onClose: () => void; onCreateAlert: (a: AlertCreate) => void;
 }) {
+  const [ivh, setIvh] = useState<IVHistory | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const run = () => api.ivHistory(symbol, 30).then((r) => alive && setIvh(r)).catch(() => {});
+    run();
+    const t = setInterval(run, 5 * 60000);
+    return () => { alive = false; clearInterval(t); };
+  }, [symbol]);
   const atmRow = useRef<HTMLTableRowElement>(null);
   const atmStrike = o.atm?.strike;
   useEffect(() => { atmRow.current?.scrollIntoView({ block: "center" }); }, [o.exp, o.root, atmStrike]);
@@ -118,7 +128,7 @@ export function OptionsPanel({ o, price, onPickContract, onClose }: {
       <div className="panel-head">
         <b>Options</b>
         <span className="muted">{o.underlying}</span>
-        <button className="icon" onClick={onClose} title="Đóng (Alt+O)">✕</button>
+        <button className="icon" onClick={onClose} title={t("Close (Alt+O)")}>✕</button>
       </div>
       <div className="panel-row">
         <select value={o.exp ?? ""} onChange={(e) => o.setExp(Number(e.target.value))}>
@@ -133,7 +143,7 @@ export function OptionsPanel({ o, price, onPickContract, onClose }: {
             {o.roots.map((r) => <option key={r} value={r}>{r}</option>)}
           </select>
         )}
-        <select value={o.width} onChange={(e) => o.setWidth(Number(e.target.value))} title="Khoảng strike quanh giá">
+        <select value={o.width} onChange={(e) => o.setWidth(Number(e.target.value))} title={t("Strike range around price")}>
           {[1, 2, 4, 8, 15].map((w) => <option key={w} value={w}>±{w}%</option>)}
         </select>
         {o.loading && <span className="muted">…</span>}
@@ -145,6 +155,22 @@ export function OptionsPanel({ o, price, onPickContract, onClose }: {
         </div>
       ) : null}
       {o.error && <div className="err">{o.error}</div>}
+      {moves.length > 0 && anchor && (
+        <div className="em-list">
+          {moves.map((m, i) => (
+            <div key={m.expiration} className="em-row">
+              <span className="dot" style={{ background: EM_COLORS[i % EM_COLORS.length] }} />
+              <b>EM {m.label}</b>
+              <span>±{m.em.toFixed(2)} ({((m.em / anchor) * 100).toFixed(2)}%)</span>
+              <span className="muted">{(anchor - m.em).toFixed(2)} – {(anchor + m.em).toFixed(2)}</span>
+              <span className="muted">IV {(m.atm_iv * 100).toFixed(1)}%</span>
+              <button className="chip" title={t("Alert when price leaves this EM band")}
+                onClick={() => onCreateAlert({ symbol, kind: "range", price: anchor + m.em, price2: anchor - m.em, note: t("Exits EM {label}", { label: m.label }) })}>🔔</button>
+            </div>
+          ))}
+        </div>
+      )}
+      <IVHistoryChart h={ivh} />
       {o.chain.length > 2 && <IVSmile rows={o.chain} price={price} />}
       <div className="chain">
         <table>
@@ -167,7 +193,7 @@ export function OptionsPanel({ o, price, onPickContract, onClose }: {
           </tbody>
         </table>
       </div>
-      <div className="muted small">Click vào giá để mở chart hợp đồng. Δ/IV từ TradingView scanner.</div>
+      <div className="muted small">{t("Click a price to open that contract's chart. Δ/IV from the TradingView scanner.")}</div>
     </div>
   );
 }
@@ -211,5 +237,37 @@ function IVSmile({ rows, price }: { rows: ChainRow[]; price?: number }) {
       <text x={W - P} y={H - 2} className="ax" textAnchor="end">{kmax}</text>
       <text x={W - P} y={10} className="ax" textAnchor="end"><tspan fill="#089981">— call</tspan> <tspan fill="#f23645">— put</tspan></text>
     </svg>
+  );
+}
+
+/** ATM IV over time (sampled by the server every few minutes), IV rank / percentile. */
+function IVHistoryChart({ h }: { h: IVHistory | null }) {
+  const W = 500, H = 70, P = 22;
+  if (!h) return null;
+  const pts = h.points;
+  if (pts.length < 2) {
+    return <div className="ivh muted small">{t("IV history: the server is collecting (every 5 min) — {n} samples.", { n: pts.length })}</div>;
+  }
+  const t0 = pts[0].ts, t1 = pts[pts.length - 1].ts;
+  const vs = pts.map((p) => p.iv), vmin = Math.min(...vs), vmax = Math.max(...vs);
+  const x = (t: number) => P + ((t - t0) / (t1 - t0 || 1)) * (W - 2 * P);
+  const y = (v: number) => H - 12 - ((v - vmin) / (vmax - vmin || 1)) * (H - 24);
+  const d = pts.map((p, i) => `${i ? "L" : "M"}${x(p.ts).toFixed(1)},${y(p.iv).toFixed(1)}`).join("");
+  const cur = vs[vs.length - 1];
+  const days = ((t1 - t0) / 86400).toFixed(1);
+  return (
+    <div className="ivh">
+      <div className="panel-row small">
+        <span>ATM IV <b>{(cur * 100).toFixed(1)}%</b></span>
+        {h.rank !== null && <span title={t("(current IV − min) / (max − min)")}>IV rank <b>{h.rank.toFixed(0)}</b></span>}
+        {h.percentile !== null && <span title={t("% of samples with IV ≤ current")}>IV pct <b>{h.percentile.toFixed(0)}</b></span>}
+        <span className="muted">{t("{d} days · {n} samples", { d: days, n: pts.length })}</span>
+      </div>
+      <svg className="smile" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label={t("ATM IV history")}>
+        <path d={d} fill="none" stroke="#ff9800" strokeWidth={1.5} />
+        <text x={P} y={H - 2} className="ax">{(vmin * 100).toFixed(1)}%</text>
+        <text x={W - P} y={10} className="ax" textAnchor="end">{(vmax * 100).toFixed(1)}%</text>
+      </svg>
+    </div>
   );
 }

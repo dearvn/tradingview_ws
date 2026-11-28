@@ -1,3 +1,5 @@
 -r ../requirements.txt
 fastapi
 uvicorn[standard]
+keyring
+platformdirs

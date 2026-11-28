@@ -1,0 +1,2 @@
+-r server/requirements.txt
+pyinstaller

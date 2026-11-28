@@ -1,0 +1,97 @@
+# Builds the desktop app for macOS (Apple Silicon) and Windows and attaches the installers
+# to a DRAFT GitHub Release. Trigger: push a tag like v0.2.0 (or run it manually).
+#
+#   git tag v0.2.0 && git push origin v0.2.0
+#
+# The builds are unsigned until you add signing secrets (see the commented env below):
+# macOS needs "Open Anyway" in System Settings > Privacy & Security, Windows shows SmartScreen.
+name: desktop
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the draft release
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14 # Apple Silicon
+          - os: windows-latest
+          # Intel Macs: add an Intel macOS runner here (e.g. `macos-15-intel`) if your account has one.
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            desktop/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            server/requirements.txt
+            requirements-desktop.txt
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os
+          p = "desktop/src-tauri/tauri.conf.json"
+          c = json.load(open(p, encoding="utf-8"))
+          c["version"] = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          json.dump(c, open(p, "w", encoding="utf-8"), indent=2)
+          PY
+
+      - name: Build web UI + Python server
+        run: |
+          python -m pip install -r requirements-desktop.txt
+          python desktop/build.py
+
+      - name: Install Tauri CLI
+        working-directory: desktop
+        run: npm ci --no-audit --no-fund
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # --- macOS signing + notarization (Apple Developer account), uncomment when available:
+          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_ID: ${{ secrets.APPLE_ID }}
+          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          projectPath: desktop
+          tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+          releaseName: TradingViewWS ${{ github.ref_name }}
+          releaseBody: |
+            Desktop app: runs the chart server on your computer with your own TradingView session.
+            Research tool, not affiliated with TradingView. Use at your own risk (see README > Disclaimer).
+
+            **macOS (Apple Silicon):** download the `.dmg`, drag the app to Applications. First start: if macOS says it
+            cannot be opened, go to System Settings > Privacy & Security and click *Open Anyway*.
+            **Windows:** run the `-setup.exe` (or `.msi`). If SmartScreen appears: *More info* > *Run anyway*.
+          releaseDraft: true
+          prerelease: false

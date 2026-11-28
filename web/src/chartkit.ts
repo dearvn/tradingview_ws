@@ -6,7 +6,7 @@ import type { Bar } from "./api";
 
 export type ChartType = "candles" | "heikin" | "bars" | "line";
 export const CHART_TYPES: [ChartType, string, string][] = [
-  ["candles", "Nến", "▮"], ["heikin", "Heikin Ashi", "▯"], ["bars", "Bars", "┤"], ["line", "Line", "∿"],
+  ["candles", "Candles", "▮"], ["heikin", "Heikin Ashi", "▯"], ["bars", "Bars", "┤"], ["line", "Line", "∿"],
 ];
 
 const UP = "#089981", DOWN = "#f23645";
@@ -39,8 +39,8 @@ export function mainData(bars: Bar[], type: ChartType) {
 
 // ---------------------------------------------------------------- timezone
 export const TIMEZONES: [string, string][] = [
-  ["exchange", "Giờ sàn"], ["America/New_York", "New York"], ["America/Chicago", "Chicago"],
-  ["Asia/Ho_Chi_Minh", "Việt Nam"], ["UTC", "UTC"], ["local", "Máy tính"],
+  ["exchange", "Exchange"], ["America/New_York", "New York"], ["America/Chicago", "Chicago"],
+  ["Asia/Ho_Chi_Minh", "Vietnam"], ["UTC", "UTC"], ["local", "Local"],
 ];
 
 export function resolveTz(tz: string, exchangeTz?: string) {

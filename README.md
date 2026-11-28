@@ -18,8 +18,6 @@ These days anyone can build trading tools with AI coding assistants — the stra
 
 This package fills that gap: it streams **realtime data from the TradingView websocket** (quote prices and OHLCV candles) across stocks, futures, forex, CFD, crypto, indices and economic data, so you can feed it straight into your own research, indicators or bot prototypes.
 
-> 🇻🇳 Ai cũng có thể dùng AI để code tool trading, nhưng thứ còn thiếu là dữ liệu. Project này giúp lấy dữ liệu realtime từ TradingView cho mục đích nghiên cứu cá nhân.
-
 ## Disclaimer
 
 **For research and educational purposes only.** This is an unofficial, independent project and is **not affiliated with,
@@ -32,10 +30,6 @@ endorsed by, or supported by TradingView, Inc.** or any exchange or data provide
 - Using it may lead TradingView to limit or suspend your account. **Use at your own risk.** The software is provided "as is",
   without warranty of any kind (see LICENSE); the authors accept no liability for any loss, including account loss or trading losses.
 - Nothing here is financial advice.
-
-> 🇻🇳 Chỉ dùng cho mục đích nghiên cứu/học tập. Dự án không chính thức, không liên quan đến TradingView. App chạy trên máy bạn, dùng
-> session của chính bạn, không thu thập hay phân phối lại dữ liệu. Bạn tự chịu trách nhiệm tuân thủ điều khoản của TradingView và
-> mọi rủi ro (kể cả bị khóa tài khoản). Không phải lời khuyên đầu tư.
 
 **Features**
 * Desktop app (macOS / Windows): up to 4 realtime charts, drawings, EMA/VWAP/Bollinger/RSI, options chain with
@@ -209,7 +203,7 @@ One TradingView connection per symbol/interval is shared by all browser tabs (`s
 | Connection status | per-chart banner when the TradingView stream is reconnecting or the session is rejected (with *Log in again* / *Settings*); global banner when the chart server is unreachable |
 | Drawings | saved on the server (`drawings.json` in the data folder), synced live between tabs/devices; old browser-only drawings are migrated automatically |
 | Touch | tap-tap to draw, drag handles, long-press for the context menu |
-| Alerts (server-side) | Alt+A at the cursor, right-click → *Đặt cảnh báo*, or 🔔 on a horizontal line. Drag the 🔔 line to move it. Cross / above / below, repeat, note. Runs on the server even with the browser closed; notifies browser (sound + toast + system notification), Telegram and Discord (configured in Settings). Stored in `alerts.json` in the data folder |
+| Alerts (server-side) | Alt+A at the cursor, right-click → *🔔 Alert at …*, or 🔔 on a horizontal line. Drag the 🔔 line to move it. Cross / above / below, repeat, note. Runs on the server even with the browser closed; notifies browser (sound + toast + system notification), Telegram and Discord (configured in Settings). Stored in `alerts.json` in the data folder |
 | Alert kinds | price (cross/above/below), **trend line** (🔔 on a selected trend/ray — follows the line when you move it), **range exit** (🔔 on a box or on an EM row in the options sidebar), **EMA20 × EMA50** on bar close (ƒx menu) |
 | IV history | the server samples ATM IV + EM every 5 min for ES, NQ, SPY and any symbol whose options you open; the sidebar shows the ATM IV curve, IV rank and IV percentile |
 | Expected move | `EM` chip: bands for ~1d / ~1w / ~1m expirations from ATM IV, off-screen levels shown as ↑/↓ at the edge; IV smile in the options sidebar |

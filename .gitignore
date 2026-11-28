@@ -1,0 +1,8 @@
+# secrets - TradingView sessionid is a full login to your account
+.env
+# recorded market data
+data/
+__pycache__/
+*.egg-info/
+virtualenv/
+.venv/

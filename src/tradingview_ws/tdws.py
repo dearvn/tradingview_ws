@@ -1,229 +1,283 @@
-from __future__ import print_function
-
-import requests,random, json, re, string
-from websocket import create_connection
+"""TradingView websocket client: realtime quotes and OHLCV bars."""
 
 import json
+import logging
+import os
 import random
-import string
 import re
-import pandas as pd
-from datetime import datetime
-from time import localtime
+import string
+import time
 
+import requests
+from websocket import WebSocketException, create_connection
 
-_API_URL_ = 'https://symbol-search.tradingview.com/symbol_search'
+from .auth import (
+    TV_URL,
+    UNAUTHORIZED_TOKEN,
+    USER_AGENT,
+    TradingViewAuthError,
+    get_auth_token_from_credentials,
+    get_user_from_session,
+)
+
+log = logging.getLogger("tradingview_ws")
+
+_API_URL_ = "https://symbol-search.tradingview.com/symbol_search/"
 _WS_URL_ = "wss://data.tradingview.com/socket.io/websocket"
+_WS_PRO_URL_ = "wss://prodata.tradingview.com/socket.io/websocket"
 
-class TradingViewWs():
-    def __init__(self, ticker, market, username = None, password = None):
+_FRAME_RE = re.compile(r"~m~(\d+)~m~")
+
+QUOTE_FIELDS = [
+    "lp", "lp_time", "ch", "chp", "volume", "bid", "ask", "bid_size", "ask_size",
+    "open_price", "high_price", "low_price", "prev_close_price",
+    "update_mode", "current_session", "description", "exchange", "type",
+    "pricescale", "minmov", "currency_code", "pro_name", "short_name", "original_name",
+]
+
+
+def split_frames(raw):
+    """Split a raw websocket message into ``~m~<len>~m~<payload>`` payloads."""
+    out, i = [], 0
+    while True:
+        m = _FRAME_RE.match(raw, i)
+        if not m:
+            break
+        start = m.end()
+        end = start + int(m.group(1))
+        out.append(raw[start:end])
+        i = end
+    return out
+
+
+def prepend_header(st):
+    return "~m~" + str(len(st)) + "~m~" + st
+
+
+def construct_message(func, param_list):
+    return json.dumps({"m": func, "p": param_list}, separators=(",", ":"))
+
+
+def generate_session(prefix):
+    return prefix + "".join(random.choice(string.ascii_lowercase) for _ in range(12))
+
+
+class TradingViewWs:
+    """
+    ticker:  "ES", "BTCUSDT", ... or a full symbol id "CME_MINI:ES1!" (skips search)
+    market:  'stock' | 'futures' | 'forex' | 'cfd' | 'crypto' | 'index' | 'economic'
+    session_id / session_sign: TradingView ``sessionid`` / ``sessionid_sign`` cookies.
+        Falls back to env vars TV_SESSIONID / TV_SESSIONID_SIGN.
+    username / password: legacy login (used only when no sessionid).
+    ws_url:  override websocket server (default: prodata for Pro accounts, data otherwise).
+    """
+
+    def __init__(self, ticker, market, username=None, password=None,
+                 session_id=None, session_sign=None, ws_url=None, reconnect=True):
         self.ticker = ticker.upper()
         self.market = market
-        self._ws_url = _WS_URL_
+        self.username = username
+        self.password = password
+        self.session_id = session_id or os.getenv("TV_SESSIONID")
+        self.session_sign = session_sign or os.getenv("TV_SESSIONID_SIGN")
+        self.reconnect = reconnect
         self._api_url = _API_URL_
-        self.token = self.get_auth_token(username, password)
+        self._ws_url_override = ws_url
+        self.user = None
+        self.token = self.refresh_token()
         self.datas = []
+        self.quote = {}
+        self.symbol_id = None
 
+    # ------------------------------------------------------------------ auth
+    def refresh_token(self):
+        if self.session_id:
+            self.user = get_user_from_session(self.session_id, self.session_sign)
+            log.info("Logged in as %s (pro=%s %s)", self.user["username"],
+                     self.user["is_pro"], self.user["pro_plan"])
+            self.token = self.user["auth_token"]
+        elif self.username and self.password:
+            self.token = get_auth_token_from_credentials(self.username, self.password)
+        else:
+            log.warning("No TradingView login - data will be delayed")
+            self.token = UNAUTHORIZED_TOKEN
+        return self.token
 
+    # Backwards compatible name
     def get_auth_token(self, username, password):
         if not username or not password:
-            return ''
+            return ""
+        return get_auth_token_from_credentials(username, password)
 
-        sign_in_url = 'https://www.tradingview.com/accounts/signin/'
+    @property
+    def ws_url(self):
+        if self._ws_url_override:
+            return self._ws_url_override
+        if self.user and self.user.get("is_pro"):
+            return _WS_PRO_URL_
+        return _WS_URL_
 
-        data = {"username": username, "password": password, "remember": "on"}
-        headers = {
-            'Referer': 'https://www.tradingview.com'
-        }
-        response = requests.post(url=sign_in_url, data=data, headers=headers)
-        auth_token = response.json()['user']['auth_token']
-        return auth_token
-
+    # --------------------------------------------------------------- symbols
     def search(self, query, type):
-        # type = 'stock' | 'futures' | 'forex' | 'cfd' | 'crypto' | 'index' | 'economic'
-        # query = what you want to search!
-        # it returns first matching item
         res = requests.get(
-            f"{self._api_url}?text={query}&type={type}"
+            self._api_url,
+            params={"text": query, "type": type},
+            headers={"Origin": TV_URL, "Referer": TV_URL + "/", "User-Agent": USER_AGENT},
+            timeout=10,
         )
-        if res.status_code == 200:
-            res = res.json()
-            assert len(res) != 0, "Nothing Found."
-            return res[0]
-        else:
-            print("Network Error!")
-            exit(1)
-
-    def generate_session(self, type):
-        string_length = 12
-        letters = string.ascii_lowercase
-        random_string = "".join(random.choice(letters) for i in range(string_length))
-        return type + random_string
-
-    def prepend_header(self, st):
-        return "~m~" + str(len(st)) + "~m~" + st
-
-    def construct_message(self, func, param_list):
-        return json.dumps({"m": func, "p": param_list}, separators=(",", ":"))
-
-    def create_message(self, func, paramList):
-        return self.prepend_header(self.construct_message(func, paramList))
-
-    def send_message(self, ws, func, args):
-        ws.send(self.create_message(func, args))
-
-    def send_ping_packet(self, ws, result):
-        ping_str = re.findall(".......(.*)", result)
-        if len(ping_str) != 0:
-            ping_str = ping_str[0]
-            ws.send("~m~" + str(len(ping_str)) + "~m~" + ping_str)
-
-    def socket_quote(self, ws, callback):
-        while True:
-            try:
-                result = ws.recv()
-
-                if "quote_completed" in result or "session_id" in result:
-                    continue
-
-                res = re.findall("^.*?({.*)$", result)
-
-                if len(res) != 0:
-                    jsonres = json.loads(res[0])
-
-                    if jsonres["m"] == "qsd":
-                        symbol = jsonres["p"][1]["n"]
-                        price = jsonres["p"][1]["v"]["lp"]
-                        callback({"symbol": symbol, "price": price})
-                else:
-                    # ping packet
-                    self.send_ping_packet(ws, result)
-            except KeyboardInterrupt:
-                break
-            except:
-                continue
-
-    def socket_bar_chart(self, ws, interval, callback):
-        while True:
-            try:
-                result = ws.recv()
-
-                if not result or "quote_completed" in result or "session_id" in result:
-                    continue
-
-                out = re.search('"s":\[(.+?)\}\]', result)
-                if not out:
-                    continue
-
-                out = out.group(1)
-
-                items = out.split(',{\"')
-
-                if len(items) != 0:
-                    datas = []
-                    for item in items:
-                        item = re.split('\[|:|,|\]', item)
-                        ind = int(item[1])
-
-                        ts = datetime.fromtimestamp(float(item[4])).strftime("%s")
-                        s = {"datetime": float(item[4]), "open": float(item[5]), "high": float(item[6]), "low": float(item[7]), "close": float(item[8]), "volume": float(item[9])}
-
-                        datas.append(s)
-
-                    if len(datas):
-                        if not len(self.datas):
-                            self.datas = datas
-                        else:
-                            l = len(self.datas)
-                            dt = float(datetime.fromtimestamp(float(self.datas[l - 1]['datetime'])).strftime("%s"))
-
-                            for item in datas:
-                                dt2 = float(datetime.fromtimestamp(float(item['datetime'])).strftime("%s"))
-                                if dt == dt2:
-                                    self.datas[l - 1] = item
-                                elif dt < dt2:
-                                    self.datas.append(item)
-                                    l = l + 1
-
-                    callback(self.datas)
-                else:
-                    # ping packet
-                    print("................retry")
-                    self.send_ping_packet(ws, interval, result)
-            except KeyboardInterrupt:
-                break
-            except Exception as e:
-                print("=========except", datetime.now(), e)
-                if ('closed' in str(e) or 'lost' in str(e)):
-                    print("=========try")
-                    self.realtime_bar_chart(5, 1, callback)
+        res.raise_for_status()
+        res = res.json()
+        assert len(res) != 0, "Nothing Found."
+        return res[0]
 
     def get_symbol_id(self, pair, market):
+        if ":" in pair:
+            return pair
         data = self.search(pair, market)
-
         symbol_name = data["symbol"]
-        if data['type'] == 'futures':
-            symbol_name = data["contracts"][0]["symbol"]
+        broker = data.get("prefix") or data.get("source_id") or data["exchange"]
+        if data["type"] == "futures" and data.get("contracts"):
+            contract = data["contracts"][0]
+            symbol_name = contract["symbol"]
+            broker = contract.get("prefix") or broker
+        return f"{broker.upper()}:{symbol_name.upper()}"
 
-        broker = data["exchange"]
-        symbol_id = f"{broker.upper()}:{symbol_name.upper()}"
-        return symbol_id
+    # ------------------------------------------------------------- transport
+    def send_message(self, ws, func, args):
+        ws.send(prepend_header(construct_message(func, args)))
 
-    def realtime_quote(self, callback):
-        # serach btcusdt from crypto category
-        symbol_id = self.get_symbol_id(self.ticker, self.market)
+    def _connect(self):
+        ws = create_connection(
+            self.ws_url,
+            header=[f"Origin: {TV_URL}", f"User-Agent: {USER_AGENT}"],
+            timeout=60,
+        )
+        self.send_message(ws, "set_auth_token", [self.token])
+        return ws
 
-        # create tunnel
-        headers = json.dumps({"Origin": "https://data.tradingview.com"})
-        ws = create_connection(self._ws_url, headers=headers)
-        session = self.generate_session("qs_")
+    def _run(self, setup, handle, callback):
+        """Connect, subscribe, dispatch messages; reconnect with backoff on drop."""
+        backoff = 1
+        while True:
+            ws = None
+            try:
+                ws = self._connect()
+                setup(ws)
+                backoff = 1
+                while True:
+                    raw = ws.recv()
+                    if not raw:
+                        continue
+                    for payload in split_frames(raw):
+                        if payload.startswith("~h~"):  # heartbeat: echo it back
+                            ws.send(prepend_header(payload))
+                            continue
+                        try:
+                            msg = json.loads(payload)
+                        except ValueError:
+                            continue
+                        if "m" not in msg:  # server hello {"session_id": ...}
+                            continue
+                        if msg["m"] in ("critical_error", "protocol_error"):
+                            raise TradingViewAuthError(f"{msg['m']}: {msg.get('p')}")
+                        handle(msg, callback)
+            except KeyboardInterrupt:
+                break
+            except (WebSocketException, OSError, TradingViewAuthError) as e:
+                if not self.reconnect:
+                    raise
+                log.warning("Connection lost (%s), reconnecting in %ss", e, backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 60)
+                try:
+                    self.refresh_token()  # auth_token is a short-lived JWT
+                except Exception as err:  # keep old token, retry next round
+                    log.warning("Token refresh failed: %s", err)
+            finally:
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
 
-        # Send messages
-        if self.token:
-            self.send_message(ws, "set_auth_token", [self.token])
-        else:
-            self.send_message(ws, "set_auth_token", ["unauthorized_user_token"])
+    # ----------------------------------------------------------------- quote
+    def realtime_quote(self, callback, fields=None):
+        """callback(dict) on every quote update.
 
-        self.send_message(ws, "quote_create_session", [session])
-        self.send_message(ws, "quote_set_fields", [session, "lp"])
-        self.send_message(ws, "quote_add_symbols", [session, symbol_id])
+        The dict holds all merged quote fields plus:
+          symbol, price (=lp), changed (fields in this update), received_at.
+        ``update_mode`` == "streaming" means realtime; "delayed_streaming_*" means delayed.
+        """
+        self.symbol_id = self.get_symbol_id(self.ticker, self.market)
+        session = generate_session("qs_")
 
-        # Start job
-        self.socket_quote(ws, callback)
+        def setup(ws):
+            self.send_message(ws, "quote_create_session", [session])
+            self.send_message(ws, "quote_set_fields", [session] + (fields or QUOTE_FIELDS))
+            self.send_message(ws, "quote_add_symbols", [session, self.symbol_id])
+            self.send_message(ws, "quote_fast_symbols", [session, self.symbol_id])
+
+        def handle(msg, cb):
+            if msg["m"] != "qsd":
+                return
+            data = msg["p"][1]
+            if data.get("s") != "ok":
+                log.warning("Quote error for %s: %s", data.get("n"), data)
+                return
+            values = data.get("v", {})
+            self.quote.update(values)
+            out = dict(self.quote)
+            out.update(symbol=data["n"], price=self.quote.get("lp"),
+                       changed=list(values.keys()), received_at=time.time())
+            cb(out)
+
+        self._run(setup, handle, callback)
+
+    # ------------------------------------------------------------------ bars
+    def _merge_bars(self, bars):
+        for b in bars:
+            v = b["v"]
+            bar = {"datetime": float(v[0]), "open": float(v[1]), "high": float(v[2]),
+                   "low": float(v[3]), "close": float(v[4]),
+                   "volume": float(v[5]) if len(v) > 5 else 0.0}
+            if self.datas and self.datas[-1]["datetime"] == bar["datetime"]:
+                self.datas[-1] = bar
+            elif not self.datas or self.datas[-1]["datetime"] < bar["datetime"]:
+                self.datas.append(bar)
+            else:  # history backfill / out of order
+                for i in range(len(self.datas) - 1, -1, -1):
+                    if self.datas[i]["datetime"] == bar["datetime"]:
+                        self.datas[i] = bar
+                        break
 
     def realtime_bar_chart(self, interval, total_candle, callback):
-        # serach btcusdt from crypto category
-        symbol_id = self.get_symbol_id(self.ticker, self.market)
+        """callback(list_of_bars) on history load and on every bar update.
 
-        # create tunnel
-        headers = json.dumps({"Origin": "https://data.tradingview.com"})
-        ws = create_connection(self._ws_url, headers=headers)
-        session = self.generate_session("qs_")
-        chart_session = self.generate_session("cs_")
+        interval: 1, 5, 15, 60, "1D", "1W" ... ; the last bar in the list is the forming bar.
+        """
+        self.symbol_id = self.get_symbol_id(self.ticker, self.market)
 
-        # Then send a message through the tunnel
-        if self.token:
-            self.send_message(ws, "set_auth_token", [self.token])
-        else:
-            self.send_message(ws, "set_auth_token", ["unauthorized_user_token"])
+        def setup(ws):
+            chart_session = generate_session("cs_")
+            self.datas = []  # resync full history after reconnect
+            self.send_message(ws, "chart_create_session", [chart_session, ""])
+            self.send_message(ws, "switch_timezone", [chart_session, "Etc/UTC"])
+            symbol = json.dumps({"symbol": self.symbol_id, "adjustment": "splits",
+                                 "session": "extended"}, separators=(",", ":"))
+            self.send_message(ws, "resolve_symbol", [chart_session, "symbol_1", "=" + symbol])
+            self.send_message(ws, "create_series",
+                              [chart_session, "s1", "s1", "symbol_1", str(interval), total_candle])
 
-        self.send_message(ws, "chart_create_session", [chart_session, ""])
-        self.send_message(ws, "quote_create_session", [session])
-        self.send_message(ws, "switch_timezone", [chart_session, "Etc/UTC"])
-        self.send_message(ws, "quote_set_fields",
-                    [session, "ch", "chp", "current_session", "description", "local_description", "language",
-                     "exchange",
-                     "fractional", "is_tradable", "lp", "lp_time", "minmov", "minmove2", "original_name", "pricescale",
-                     "pro_name", "short_name", "type", "update_mode", "volume", "currency_code", "rchp", "rtc"])
-        #self.send_message(ws, "quote_add_symbols", [session, symbol_id, {"flags": ['force_permission']}])
-        #self.send_message(ws, "quote_fast_symbols", [session, symbol_id])
+        def handle(msg, cb):
+            if msg["m"] in ("timescale_update", "du"):
+                series = msg["p"][1].get("s1") or {}
+                bars = series.get("s") or []
+                if bars:
+                    self._merge_bars(bars)
+                    cb(self.datas)
+            elif msg["m"] == "symbol_error":
+                raise ValueError(f"symbol_error (bad symbol, not retried): {msg['p']}")
+            elif msg["m"] == "series_error":
+                log.error("series_error: %s", msg["p"])
 
-        # st='~m~140~m~{"m":"resolve_symbol","p":}'
-        # p1, p2 = filter_raw_message(st)
-        self.send_message(ws, "resolve_symbol", [chart_session, "symbol_1",
-                                           "={\"symbol\":\""+symbol_id+"\",\"adjustment\":\"splits\",\"session\":\"extended\"}"])
-        self.send_message(ws, "create_series", [chart_session, "s1", "s1", "symbol_1", str(interval), total_candle])
-        # self.send_message(ws, "create_study", [chart_session,"st4","st1","s1","ESD@tv-scripting-101!",{"text":"BNEhyMp2zcJFvntl+CdKjA==_DkJH8pNTUOoUT2BnMT6NHSuLIuKni9D9SDMm1UOm/vLtzAhPVypsvWlzDDenSfeyoFHLhX7G61HDlNHwqt/czTEwncKBDNi1b3fj26V54CkMKtrI21tXW7OQD/OSYxxd6SzPtFwiCVAoPbF2Y1lBIg/YE9nGDkr6jeDdPwF0d2bC+yN8lhBm03WYMOyrr6wFST+P/38BoSeZvMXI1Xfw84rnntV9+MDVxV8L19OE/0K/NBRvYpxgWMGCqH79/sHMrCsF6uOpIIgF8bEVQFGBKDSxbNa0nc+npqK5vPdHwvQuy5XuMnGIqsjR4sIMml2lJGi/XqzfU/L9Wj9xfuNNB2ty5PhxgzWiJU1Z1JTzsDsth2PyP29q8a91MQrmpZ9GwHnJdLjbzUv3vbOm9R4/u9K2lwhcBrqrLsj/VfVWMSBP","pineId":"TV_SPLITS","pineVersion":"8.0"}])
-
-        # Start job
-        self.socket_bar_chart(ws, interval, callback)
+        self._run(setup, handle, callback)

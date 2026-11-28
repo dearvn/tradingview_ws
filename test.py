@@ -9,4 +9,4 @@ if __name__ == "__main__":
     pair = "ES"
     market = "futures"
     trading = td.TradingViewWs(pair, market)
-    trading.realtime(callbackFunc)
+    trading.realtime_quote(callbackFunc)

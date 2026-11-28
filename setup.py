@@ -24,6 +24,7 @@ VERSION = '0.0.3'
 REQUIRED = [
     'requests',
     'websocket-client',
+    'pandas',
 ]
 
 # What packages are optional?

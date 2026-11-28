@@ -5,6 +5,7 @@ export type Quote = {
   volume?: number; update_mode?: string; current_session?: string; description?: string;
   exchange?: string; type?: string; pricescale?: number; minmov?: number;
   currency_code?: string; short_name?: string; symbol?: string; received_at?: number;
+  prev_close_price?: number; has_settlement?: boolean;
 };
 
 export type SearchItem = { id: string; description: string; type: string; exchange: string };

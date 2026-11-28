@@ -57,7 +57,7 @@ kbd { font-size: 10px; color: var(--muted); border: 1px solid var(--border); bor
 .tool.on { color: var(--accent); background: #2962ff22; }
 .tools .sep { width: 24px; height: 1px; background: var(--border); margin: 6px 0; }
 
-.status { position: absolute; left: 54px; bottom: 34px; z-index: 5; font-size: 11px; display: flex; align-items: center; gap: 4px; pointer-events: none; }
+.status { position: absolute; left: 100px; bottom: 36px; z-index: 5; font-size: 11px; display: flex; align-items: center; gap: 4px; pointer-events: none; }
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
 .dot.ok { background: var(--up); }
 .dot.bad { background: var(--down); }
@@ -97,3 +97,4 @@ kbd { font-size: 10px; color: var(--muted); border: 1px solid var(--border); bor
   .options-panel { left: 52px; right: 8px; width: auto; top: auto; bottom: 40px; max-height: 50%; }
   .search li { grid-template-columns: 1fr; gap: 2px; }
 }
+.search .section { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; padding: 8px 8px 4px; }

@@ -478,7 +478,13 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
   }, [bar]);
   const f = (v?: number | null) => (v == null ? "–" : v.toFixed(decimals));
   const chg = bar && prevClose ? bar.close - prevClose : undefined;
-  const up = (quote.ch ?? 0) >= 0;
+  // Header price = last trade (same as price axis). Change vs previous session close.
+  const lastPx = last?.close ?? quote.lp;
+  const ref = quote.prev_close_price ?? (quote.lp != null && quote.ch != null ? quote.lp - quote.ch : undefined);
+  const dayChg = lastPx != null && ref ? lastPx - ref : undefined;
+  const up = (dayChg ?? 0) >= 0;
+  const closed = quote.current_session === "out_of_session";
+  const showSettle = closed && quote.has_settlement && quote.lp != null && lastPx != null && Math.abs(quote.lp - lastPx) > 1e-9;
   const mode = quote.update_mode;
   const realtime = mode === "streaming";
   const delayMin = mode?.startsWith("delayed_streaming_") ? Math.round(+mode.split("_").pop()! / 60) : null;
@@ -529,8 +535,14 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
           <span className="muted">Vol {bar ? fmtVol(bar.volume) : "–"}</span>
         </div>
         <div className="row">
-          <span className={up ? "big upc" : "big dn"}>{f(quote.lp)}</span>
-          <span className={up ? "upc" : "dn"}>{quote.ch != null ? `${quote.ch >= 0 ? "+" : ""}${quote.ch.toFixed(decimals)} (${quote.chp?.toFixed(2) ?? "–"}%)` : ""}</span>
+          <span className={up ? "big upc" : "big dn"} title="Giá khớp cuối">{f(lastPx)}</span>
+          {dayChg !== undefined && ref && (
+            <span className={up ? "upc" : "dn"} title={`So với đóng cửa phiên trước ${ref.toFixed(decimals)}`}>
+              {dayChg >= 0 ? "+" : ""}{dayChg.toFixed(decimals)} ({((dayChg / ref) * 100).toFixed(2)}%)
+              <span className="muted small"> vs {ref.toFixed(decimals)}</span>
+            </span>
+          )}
+          {showSettle && <span className="muted" title="Giá settlement / đóng phiên của TradingView">Settle {f(quote.lp)}</span>}
           {quote.bid != null && quote.ask != null && (
             <span className="muted">bid {f(quote.bid)} · ask {f(quote.ask)}</span>
           )}

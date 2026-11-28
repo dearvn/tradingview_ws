@@ -44,7 +44,8 @@ _user_lock = threading.Lock()
 _user = {"value": None, "at": 0.0}
 QUOTE_FIELDS_UI = ("lp", "lp_time", "ch", "chp", "bid", "ask", "volume", "update_mode",
                    "current_session", "description", "exchange", "type", "pricescale",
-                   "minmov", "currency_code", "short_name", "symbol", "received_at")
+                   "minmov", "currency_code", "short_name", "symbol", "received_at",
+                   "prev_close_price", "has_settlement")
 
 
 def get_user():

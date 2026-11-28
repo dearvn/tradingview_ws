@@ -10,7 +10,11 @@ export function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [connected, setConnected] = useState(false);
 
-  useEffect(() => { save("symbol", symbol); document.title = `${symbol} · TV Realtime`; }, [symbol]);
+  useEffect(() => {
+    save("symbol", symbol);
+    save("recentSymbols", [symbol, ...load<string[]>("recentSymbols", []).filter((s) => s !== symbol)].slice(0, 8));
+    document.title = `${symbol} · TV Realtime`;
+  }, [symbol]);
   useEffect(() => { save("interval", interval); }, [interval]);
   useEffect(() => stream.onStatus(setConnected), []);
   useEffect(() => {

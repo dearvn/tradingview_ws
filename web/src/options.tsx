@@ -118,7 +118,7 @@ export function OptionsPanel({ o, price, onPickContract, onClose }: {
       <div className="panel-head">
         <b>Options</b>
         <span className="muted">{o.underlying}</span>
-        <button className="icon" onClick={onClose} title="Đóng (O)">✕</button>
+        <button className="icon" onClick={onClose} title="Đóng (Alt+O)">✕</button>
       </div>
       <div className="panel-row">
         <select value={o.exp ?? ""} onChange={(e) => o.setExp(Number(e.target.value))}>

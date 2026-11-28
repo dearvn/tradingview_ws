@@ -109,11 +109,11 @@ One TradingView connection per symbol/interval is shared by all browser tabs (`s
 | Action | How |
 |---|---|
 | Change symbol | click the symbol, or just start typing a letter |
-| Interval | buttons in the legend (1m … 1M) |
+| Interval | buttons in the legend (1m … 1M), or type minutes (e.g. `15`) + Enter |
 | Older history | drag the chart left — loads 500 more bars (`request_more_data`) |
 | Indicators | `ƒx` menu: EMA 20/50, VWAP, Bollinger, Volume, RSI pane |
 | Drawings | left toolbar or Alt+H (horizontal), Alt+T (trend), Alt+R (ray), Alt+B (box), Alt+M / Shift+click (measure). Drag handles to edit, Del to delete, right-click for menu. Saved per symbol in the browser |
-| Options | `O` key: option chain (bid/ask, IV, Δ), ATM IV, expected-move band, strike levels on the chart; click a price to open that contract's chart, `←` to go back |
+| Options | `Alt+O`: option chain (bid/ask, IV, Δ), ATM IV, expected-move band, strike levels on the chart; click a price to open that contract's chart, `←` to go back |
 | Status | Realtime / delayed badge from `update_mode`, TradingView TA rating, session user |
 | Edit drawings | select → floating bar: color, width, dashed, ray, clone, delete. ⌘Z / ⇧⌘Z undo/redo |
 | Chart type / timezone | top-right: Candles, Heikin Ashi, Bars, Line · exchange / New York / Chicago / Vietnam / UTC |

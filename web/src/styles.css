@@ -162,7 +162,7 @@ kbd { font-size: 10px; color: var(--muted); border: 1px solid var(--border); bor
 .topright { right: calc(var(--side) + 76px); }
 .toasts { right: calc(var(--side) + 76px); }
 .alerts-panel { right: calc(var(--side) + 70px); }
-.legend { max-width: calc(100% - var(--side) - 340px); }
+.legend { max-width: calc(100% - var(--side) - 270px); }
 .options-panel { top: 0; right: 0; bottom: 0; width: var(--side); max-height: none; border-radius: 0; border-width: 0 0 0 1px; box-shadow: none; background: var(--bg); }
 .options-panel .smile { flex-shrink: 0; }
 .options-panel .chain { flex: 1; }
@@ -170,3 +170,24 @@ kbd { font-size: 10px; color: var(--muted); border: 1px solid var(--border); bor
   .chart-wrap.with-side { --side: 0px; }
   .options-panel { top: auto; left: 44px; width: auto; height: 45%; border-width: 1px 0 0 0; }
 }
+
+.loading { position: absolute; left: calc(44px + (100% - 44px - var(--side)) / 2); top: 45%; transform: translate(-50%, -50%); z-index: 4; display: flex; align-items: center; gap: 10px; color: var(--muted); background: #131722e6; padding: 10px 16px; border-radius: 8px; pointer-events: none; }
+.spinner { width: 14px; height: 14px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.iv-input { position: absolute; left: calc(44px + (100% - 44px - var(--side)) / 2); bottom: 90px; transform: translateX(-50%); z-index: 20; background: var(--panel); border: 1px solid var(--accent); border-radius: 6px; padding: 8px 14px; font-size: 15px; box-shadow: 0 6px 24px #0009; }
+
+/* phone: compact legend, scrollable interval strip */
+@media (max-width: 700px) {
+  .legend { max-width: calc(100% - 110px); left: 50px; }
+  .desc, .legend .ohlc, .legend .muted, .legend .inds, .legend .badge:not(.ok):not(.warn) { display: none; }
+  .legend .row:first-child { flex-wrap: wrap; }
+  .intervals { display: flex; order: 3; max-width: calc(100vw - 120px); overflow-x: auto; scrollbar-width: none; }
+  .intervals::-webkit-scrollbar { display: none; }
+  .big { font-size: 16px; }
+  .status { left: 90px; font-size: 10px; }
+  .status .muted { display: none; }
+  .selbar { bottom: 70px; max-width: calc(100% - 60px); overflow-x: auto; }
+}
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+.options-panel .chain table { font-size: 11px; }
+.options-panel .chain td, .options-panel .chain th { padding: 2px 3px; }

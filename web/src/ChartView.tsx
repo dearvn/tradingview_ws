@@ -74,6 +74,8 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
   const [alertDrag, setAlertDrag] = useState<{ id: string; price: number } | null>(null);
   const [ta, setTa] = useState<TA | null>(null);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [ivInput, setIvInput] = useState<string | null>(null);
 
   const al = useAlerts();
   const symAlerts = useMemo(() => al.alerts.filter((a) => a.symbol === symbol && a.active), [al.alerts, symbol]);
@@ -225,7 +227,9 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
   useEffect(() => {
     const chart = chartRef.current!;
     bars.current = []; more.current = { loading: false, exhausted: false };
-    mainRef.current?.setData([]); setLast(null); setError("");
+    mainRef.current?.setData([]); setLast(null); setError(""); setLoading(true);
+    Object.values(indRef.current).forEach((x) => x.setData([]));
+    volRef.current?.setData([]);
     const key = barsKey(symbol, interval);
     let first = true;
 
@@ -250,6 +254,7 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
         const range = chart.timeScale().getVisibleLogicalRange();
         const added = old.length && nb.length > old.length && nb[0].time < old[0].time
           ? nb.findIndex((b) => b.time === old[0].time) : -1;
+        setLoading(false);
         if (more.current.loading && nb.length <= old.length) more.current.exhausted = true;
         more.current.loading = false;
         bars.current = nb;
@@ -291,6 +296,7 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
 
   useEffect(() => {
     let alive = true;
+    setTa(null);
     const run = () => api.ta(symbol).then((r) => alive && setTa(r)).catch(() => alive && setTa(null));
     run();
     const t = setInterval(run, 60000);
@@ -597,6 +603,7 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
       if (mod && k === "y") { e.preventDefault(); redo(); return; }
       if (mod) return;
       if (e.key === "Escape") {
+        setIvInput(null);
         ix.current.pending = null; ix.current.measure = null;
         setTool("cursor"); setMenu(null); setOpenMenu(null); setSelected(null);
       } else if ((e.key === "Delete" || e.key === "Backspace") && live.current.selected) {
@@ -609,8 +616,14 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
         e.preventDefault();
         setTool(({ KeyH: "hline", KeyT: "trend", KeyR: "ray", KeyB: "rect", KeyM: "measure" } as const)[e.code as "KeyH"]);
         ix.current.pending = null;
-      } else if (!e.altKey && !e.shiftKey && k === "o") {
-        setOptOn((v) => !v);
+      } else if (e.altKey && e.code === "KeyO") {
+        e.preventDefault(); setOptOn((v) => !v);
+      } else if (!e.altKey && /^[0-9]$/.test(e.key)) {
+        setIvInput((v) => ((v ?? "") + e.key).replace(/^0+/, "").slice(0, 4) || null);
+      } else if (e.key === "Enter" && ivRef.current) {
+        const n = parseInt(ivRef.current, 10);
+        if (n >= 1 && n <= 1440) onInterval(String(n));
+        setIvInput(null);
       } else if (!e.altKey && /^[a-z]$/i.test(e.key)) {
         setSearch(e.key.toUpperCase());
       }
@@ -618,7 +631,14 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search, undo, redo, addAlert, setDrawings]);
+  }, [search, undo, redo, addAlert, setDrawings, onInterval]);
+  const ivRef = useRef<string | null>(null);
+  ivRef.current = ivInput;
+  useEffect(() => {
+    if (ivInput === null) return;
+    const t = setTimeout(() => setIvInput(null), 4000);
+    return () => clearTimeout(t);
+  }, [ivInput]);
 
   // ------------------------------------------------------------ view
   const bar = hover ?? last;
@@ -654,6 +674,8 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
   return (
     <div className={optOn && !isOption ? "chart-wrap with-side" : "chart-wrap"} onMouseDown={() => setOpenMenu(null)}>
       <div ref={box} className="chart" />
+      {loading && !error && <div className="loading"><span className="spinner" />Đang tải {symbol}…</div>}
+      {ivInput !== null && <div className="iv-input">Khung thời gian: <b>{ivInput}</b><span className="muted"> phút · Enter</span></div>}
       <svg ref={svg} className="overlay" />
 
       {/* legend + top controls */}
@@ -677,7 +699,7 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
               </div>
             )}
           </span>
-          {!isOption && <button className={optOn ? "chip on" : "chip"} onClick={() => setOptOn(!optOn)} title="Options (O)">Options</button>}
+          {!isOption && <button className={optOn ? "chip on" : "chip"} onClick={() => setOptOn(!optOn)} title="Options (Alt+O)">Options</button>}
           {optOn && !isOption && <>
             <button className={emOn ? "chip on" : "chip"} onClick={() => setEmOn(!emOn)} title="Expected move nhiều kỳ hạn">EM</button>
             <button className={optLines ? "chip on" : "chip"} onClick={() => setOptLines(!optLines)} title="Strike quanh ATM">Strikes</button>
@@ -794,7 +816,7 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
       </div>
 
       {menu && (
-        <div className="menu" style={{ left: Math.min(menu.x, (box.current?.clientWidth ?? 800) - 240), top: menu.y }} onMouseDown={(e) => e.stopPropagation()}>
+        <div className="menu" style={{ left: Math.min(menu.x, (box.current?.clientWidth ?? 800) - 250), top: Math.max(4, Math.min(menu.y, (box.current?.clientHeight ?? 800) - 290)) }} onMouseDown={(e) => e.stopPropagation()}>
           {menu.alertId && <>
             <button onClick={() => { setAlertsOpen(true); closeMenu(); }}>Sửa cảnh báo…</button>
             <button onClick={() => { al.remove(menu.alertId!); closeMenu(); }}>Xóa cảnh báo</button>
@@ -812,7 +834,7 @@ export function ChartView({ symbol, interval, onSymbol, onInterval, onBack, sess
           </>}
           <hr />
           <button disabled={!hist.current.undo.length} onClick={() => { undo(); closeMenu(); }}>Hoàn tác <kbd>⌘Z</kbd></button>
-          <button onClick={() => { setOptOn(!optOn); closeMenu(); }}>{optOn ? "Ẩn" : "Hiện"} options <kbd>O</kbd></button>
+          <button onClick={() => { setOptOn(!optOn); closeMenu(); }}>{optOn ? "Ẩn" : "Hiện"} options <kbd>Alt O</kbd></button>
           <button onClick={() => { setDrawings([]); setSelected(null); closeMenu(); }}>Xóa tất cả hình vẽ</button>
           <button onClick={() => { resetView(); closeMenu(); }}>Reset view</button>
         </div>

@@ -1,11 +1,12 @@
-import type { IChartApi, ISeriesApi, Logical } from "lightweight-charts";
+import type { IChartApi, ISeriesApi, Logical, SeriesType } from "lightweight-charts";
 import type { Bar } from "./api";
 
 export type Pt = { time: number; price: number };
+type Style = { color: string; width?: number; dash?: boolean };
 export type Drawing =
-  | { id: string; kind: "hline"; price: number; color: string }
-  | { id: string; kind: "trend"; a: Pt; b: Pt; color: string; extend?: boolean }
-  | { id: string; kind: "rect"; a: Pt; b: Pt; color: string };
+  | ({ id: string; kind: "hline"; price: number } & Style)
+  | ({ id: string; kind: "trend"; a: Pt; b: Pt; extend?: boolean } & Style)
+  | ({ id: string; kind: "rect"; a: Pt; b: Pt } & Style);
 
 export type Tool = "cursor" | "hline" | "trend" | "ray" | "rect" | "measure";
 
@@ -13,7 +14,7 @@ export const uid = () => Math.random().toString(36).slice(2, 10);
 
 /** Maps between (time, price) and pixels, including the empty area right of the last bar. */
 export class Coords {
-  constructor(private chart: IChartApi, private series: ISeriesApi<"Candlestick">, private bars: Bar[]) {}
+  constructor(private chart: IChartApi, private series: ISeriesApi<SeriesType>, private bars: Bar[]) {}
 
   get step() {
     const b = this.bars;
@@ -114,9 +115,10 @@ export function renderDrawings(ds: Drawing[], c: Coords, width: number, selected
         ex = bx > ax ? width : 0;
         ey = ay + ((by - ay) * (ex - ax)) / (bx - ax);
       }
-      out += `<line x1="${ax}" y1="${ay}" x2="${ex}" y2="${ey}" stroke="${d.color}" stroke-width="${sel ? 2.5 : 1.5}"/>`;
+      const w = (d.width ?? 1.5) + (sel ? 1 : 0);
+      out += `<line x1="${ax}" y1="${ay}" x2="${ex}" y2="${ey}" stroke="${d.color}" stroke-width="${w}"${d.dash ? ' stroke-dasharray="6 4"' : ""}/>`;
     } else {
-      out += `<rect x="${Math.min(ax, bx)}" y="${Math.min(ay, by)}" width="${Math.abs(bx - ax)}" height="${Math.abs(by - ay)}" fill="${d.color}22" stroke="${d.color}" stroke-width="${sel ? 2 : 1}"/>`;
+      out += `<rect x="${Math.min(ax, bx)}" y="${Math.min(ay, by)}" width="${Math.abs(bx - ax)}" height="${Math.abs(by - ay)}" fill="${d.color}22" stroke="${d.color}" stroke-width="${(d.width ?? 1) + (sel ? 1 : 0)}"${d.dash ? ' stroke-dasharray="6 4"' : ""}/>`;
     }
     if (sel) {
       for (const [x, y] of [[ax, ay], [bx, by]])

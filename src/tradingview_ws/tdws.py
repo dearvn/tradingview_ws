@@ -34,7 +34,7 @@ QUOTE_FIELDS = [
     "open_price", "high_price", "low_price", "prev_close_price",
     "update_mode", "current_session", "description", "exchange", "type",
     "pricescale", "minmov", "currency_code", "pro_name", "short_name", "original_name",
-    "has_settlement",
+    "has_settlement", "timezone",
 ]
 
 

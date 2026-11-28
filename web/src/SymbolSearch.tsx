@@ -2,16 +2,40 @@ import { useEffect, useRef, useState } from "react";
 import { api, type SearchItem } from "./api";
 import { load } from "./storage";
 
+const it = (id: string, description: string, type: string, exchange: string): SearchItem => ({ id, description, type, exchange });
 const POPULAR: SearchItem[] = [
-  { id: "CME_MINI:ES1!", description: "E-mini S&P 500 Futures", type: "futures", exchange: "CME" },
-  { id: "CME_MINI:NQ1!", description: "E-mini Nasdaq-100 Futures", type: "futures", exchange: "CME" },
-  { id: "CBOT_MINI:YM1!", description: "E-mini Dow Futures", type: "futures", exchange: "CBOT" },
-  { id: "CME_MINI:RTY1!", description: "E-mini Russell 2000 Futures", type: "futures", exchange: "CME" },
-  { id: "COMEX:GC1!", description: "Gold Futures", type: "futures", exchange: "COMEX" },
-  { id: "NYMEX:CL1!", description: "Crude Oil Futures", type: "futures", exchange: "NYMEX" },
-  { id: "AMEX:SPY", description: "SPDR S&P 500 ETF", type: "fund", exchange: "NYSE Arca" },
-  { id: "NASDAQ:QQQ", description: "Invesco QQQ Trust", type: "fund", exchange: "NASDAQ" },
-  { id: "BINANCE:BTCUSDT", description: "Bitcoin / TetherUS", type: "spot", exchange: "Binance" },
+  it("CME_MINI:ES1!", "E-mini S&P 500 Futures", "futures", "CME"),
+  it("CME_MINI:NQ1!", "E-mini Nasdaq-100 Futures", "futures", "CME"),
+  it("CBOT_MINI:YM1!", "E-mini Dow Futures", "futures", "CBOT"),
+  it("CME_MINI:RTY1!", "E-mini Russell 2000 Futures", "futures", "CME"),
+  it("COMEX:GC1!", "Gold Futures", "futures", "COMEX"),
+  it("NYMEX:CL1!", "Crude Oil Futures", "futures", "NYMEX"),
+  it("CME:6E1!", "Euro FX Futures", "futures", "CME"),
+  it("CBOT:ZN1!", "10-Year T-Note Futures", "futures", "CBOT"),
+  it("AMEX:SPY", "SPDR S&P 500 ETF", "stock", "NYSE Arca"),
+  it("NASDAQ:QQQ", "Invesco QQQ Trust", "stock", "NASDAQ"),
+  it("NASDAQ:NVDA", "NVIDIA", "stock", "NASDAQ"),
+  it("NASDAQ:AAPL", "Apple", "stock", "NASDAQ"),
+  it("NASDAQ:TSLA", "Tesla", "stock", "NASDAQ"),
+  it("NASDAQ:MSFT", "Microsoft", "stock", "NASDAQ"),
+  it("NASDAQ:AMZN", "Amazon", "stock", "NASDAQ"),
+  it("NASDAQ:META", "Meta Platforms", "stock", "NASDAQ"),
+  it("BINANCE:BTCUSDT", "Bitcoin / TetherUS", "crypto", "Binance"),
+  it("BINANCE:ETHUSDT", "Ethereum / TetherUS", "crypto", "Binance"),
+  it("BINANCE:SOLUSDT", "Solana / TetherUS", "crypto", "Binance"),
+  it("BINANCE:XRPUSDT", "XRP / TetherUS", "crypto", "Binance"),
+  it("FX:EURUSD", "Euro / US Dollar", "forex", "FXCM"),
+  it("FX:GBPUSD", "British Pound / US Dollar", "forex", "FXCM"),
+  it("FX:USDJPY", "US Dollar / Japanese Yen", "forex", "FXCM"),
+  it("OANDA:XAUUSD", "Gold Spot / US Dollar", "forex", "OANDA"),
+  it("SP:SPX", "S&P 500 Index", "index", "S&P"),
+  it("NASDAQ:NDX", "Nasdaq 100 Index", "index", "NASDAQ"),
+  it("DJ:DJI", "Dow Jones Industrial Average", "index", "DJ"),
+  it("CBOE:VIX", "CBOE Volatility Index", "index", "CBOE"),
+  it("TVC:DXY", "US Dollar Index", "index", "TVC"),
+  it("CAPITALCOM:US500", "US 500", "cfd", "Capital.com"),
+  it("CAPITALCOM:US100", "US Tech 100", "cfd", "Capital.com"),
+  it("CAPITALCOM:GOLD", "Gold", "cfd", "Capital.com"),
 ];
 
 const TYPES = [
@@ -44,8 +68,10 @@ export function SymbolSearch({ initial, onPick, onClose }: {
   const recent = load<string[]>("recentSymbols", []);
   const empty = !q.trim();
   const shown: SearchItem[] = empty
-    ? [...recent.map((id) => POPULAR.find((p) => p.id === id) ?? { id, description: "", type: "", exchange: "" }),
-       ...POPULAR.filter((p) => !recent.includes(p.id))]
+    ? (type
+      ? POPULAR.filter((p) => p.type === type)
+      : [...recent.map((id) => POPULAR.find((p) => p.id === id) ?? it(id, "", "", "")),
+         ...POPULAR.filter((p) => !recent.includes(p.id) && ["CME_MINI:ES1!", "CME_MINI:NQ1!", "COMEX:GC1!", "NYMEX:CL1!", "AMEX:SPY", "NASDAQ:QQQ", "NASDAQ:NVDA", "BINANCE:BTCUSDT", "CBOE:VIX"].includes(p.id))])
     : items;
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -65,11 +91,13 @@ export function SymbolSearch({ initial, onPick, onClose }: {
           placeholder='Tìm mã: ES, NQ, AAPL, BTCUSDT hoặc nhập id "CME_MINI:ES1!"' />
         <div className="chips">
           {TYPES.map(([v, label]) => (
-            <button key={v} className={type === v ? "chip on" : "chip"} onClick={() => setType(v)}>{label}</button>
+            <button key={v} className={type === v ? "chip on" : "chip"}
+              onClick={() => { setType(v); setActive(0); input.current?.focus(); }}>{label}</button>
           ))}
         </div>
         {err && <div className="err">{err}</div>}
-        {empty && <div className="section">{recent.length ? "Gần đây · Phổ biến" : "Phổ biến"}</div>}
+        {empty && <div className="section">{type ? `Phổ biến · ${TYPES.find((t) => t[0] === type)?.[1]} — gõ để tìm thêm` : recent.length ? "Gần đây · Phổ biến" : "Phổ biến"}</div>}
+        {!empty && !items.length && !err && <div className="section">Không tìm thấy “{q}”</div>}
         <ul>
           {shown.map((it, i) => (
             <li key={it.id + i} className={i === active ? "active" : ""} onMouseEnter={() => setActive(i)}

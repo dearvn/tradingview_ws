@@ -98,3 +98,75 @@ kbd { font-size: 10px; color: var(--muted); border: 1px solid var(--border); bor
   .search li { grid-template-columns: 1fr; gap: 2px; }
 }
 .search .section { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; padding: 8px 8px 4px; }
+
+/* ---- v2: top-right cluster, selection toolbar, alerts, toasts, smile ---- */
+.topright { position: absolute; top: 6px; right: 76px; z-index: 7; display: flex; gap: 4px; }
+.dropdown.right { left: auto; right: 0; }
+.dropdown button { text-align: left; padding: 5px 8px; border-radius: 4px; white-space: nowrap; display: flex; justify-content: space-between; gap: 12px; }
+.dropdown button:hover { background: var(--border); }
+.dropdown button.on { color: #fff; background: #2962ff33; }
+.tool:disabled { opacity: .3; cursor: default; }
+.tool:disabled:hover { background: none; }
+
+.selbar { position: absolute; left: 50%; bottom: 44px; transform: translateX(-50%); z-index: 9; display: flex; align-items: center; gap: 4px; padding: 5px 6px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 24px #0009; }
+.swatch { width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; }
+.swatch.on { border-color: #fff; }
+.vsep { width: 1px; height: 18px; background: var(--border); margin: 0 2px; }
+.wline { display: inline-block; width: 16px; background: currentColor; vertical-align: middle; }
+.chip.danger:hover { background: #f2364533; }
+
+.menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
+.menu hr:first-child { display: none; }
+.menu button:disabled { opacity: .4; cursor: default; }
+.menu kbd { margin-left: 16px; }
+
+.alerts-panel { right: 70px; bottom: 44px; width: 600px; max-height: 50%; display: flex; flex-direction: column; padding: 8px; gap: 6px; }
+.alert-list { overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.alert-row { display: grid; grid-template-columns: 150px 118px 100px 1fr 34px 42px 24px; gap: 6px; align-items: center; padding: 3px 4px; border-radius: 4px; }
+.alert-row:hover { background: #2a2e3966; }
+.alert-row.off { opacity: .55; }
+.alert-row input.num { width: 100%; font-variant-numeric: tabular-nums; }
+.alert-row input.note { width: 100%; }
+.sym-link { text-align: left; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sym-link:hover { color: var(--accent); }
+.tiny { display: flex; align-items: center; gap: 2px; font-size: 12px; cursor: pointer; }
+.pill { font-size: 11px; padding: 2px 0; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); }
+.pill.on { color: #131722; background: #f7a600; border-color: #f7a600; font-weight: 700; }
+.empty { color: var(--muted); padding: 12px 4px; }
+.icon { color: var(--muted); padding: 0 4px; }
+.icon:hover { color: var(--text); }
+
+.toasts { position: absolute; right: 76px; top: 44px; z-index: 40; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+.toast { display: flex; align-items: center; gap: 8px; background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px; padding: 8px 10px; box-shadow: 0 8px 30px #000a; max-width: 420px; animation: slidein .18s ease-out; }
+.toast.alert { border-left-color: #f7a600; }
+.toast.error { border-left-color: var(--down); }
+.toast-text { white-space: pre-line; }
+@keyframes slidein { from { transform: translateX(20px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+.smile { width: 100%; height: 90px; background: #131722; border-radius: 6px; }
+.smile .ax { fill: var(--muted); font-size: 10px; }
+.overlay .mono { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 900px) {
+  .topright { top: auto; bottom: 36px; right: 70px; }
+  .alerts-panel { left: 52px; right: 8px; width: auto; }
+  .alert-row { grid-template-columns: 1fr 1fr 1fr; }
+}
+@media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
+
+/* ---- options as a docked right sidebar: the chart shrinks instead of being covered ---- */
+.chart-wrap { --side: 0px; }
+.chart-wrap.with-side { --side: 440px; }
+.chart { right: var(--side); }
+.overlay { width: calc(100% - 44px - var(--side)); }
+.topright { right: calc(var(--side) + 76px); }
+.toasts { right: calc(var(--side) + 76px); }
+.alerts-panel { right: calc(var(--side) + 70px); }
+.legend { max-width: calc(100% - var(--side) - 340px); }
+.options-panel { top: 0; right: 0; bottom: 0; width: var(--side); max-height: none; border-radius: 0; border-width: 0 0 0 1px; box-shadow: none; background: var(--bg); }
+.options-panel .smile { flex-shrink: 0; }
+.options-panel .chain { flex: 1; }
+@media (max-width: 900px) {
+  .chart-wrap.with-side { --side: 0px; }
+  .options-panel { top: auto; left: 44px; width: auto; height: 45%; border-width: 1px 0 0 0; }
+}

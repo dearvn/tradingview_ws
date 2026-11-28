@@ -115,6 +115,11 @@ One TradingView connection per symbol/interval is shared by all browser tabs (`s
 | Drawings | left toolbar or Alt+H (horizontal), Alt+T (trend), Alt+R (ray), Alt+B (box), Alt+M / Shift+click (measure). Drag handles to edit, Del to delete, right-click for menu. Saved per symbol in the browser |
 | Options | `O` key: option chain (bid/ask, IV, Δ), ATM IV, expected-move band, strike levels on the chart; click a price to open that contract's chart, `←` to go back |
 | Status | Realtime / delayed badge from `update_mode`, TradingView TA rating, session user |
+| Edit drawings | select → floating bar: color, width, dashed, ray, clone, delete. ⌘Z / ⇧⌘Z undo/redo |
+| Chart type / timezone | top-right: Candles, Heikin Ashi, Bars, Line · exchange / New York / Chicago / Vietnam / UTC |
+| Bar countdown | under the last price label |
+| Alerts (server-side) | Alt+A at the cursor, right-click → *Đặt cảnh báo*, or 🔔 on a horizontal line. Drag the 🔔 line to move it. Cross / above / below, repeat, note. Runs on the server even with the browser closed; notifies browser (sound + toast + system notification), Telegram and Discord (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `DISCORD_WEBHOOK_URL` in `.env`). Stored in `data/alerts.json` |
+| Expected move | `EM` chip: bands for ~1d / ~1w / ~1m expirations from ATM IV, off-screen levels shown as ↑/↓ at the edge; IV smile in the options sidebar |
 
 Options data comes from the TradingView options scanner (US equity/ETF options via OPRA, CME/COMEX futures options). With a Premium session, CME futures options stream realtime; OPRA options are delayed 15 min unless your plan includes OPRA realtime.
 

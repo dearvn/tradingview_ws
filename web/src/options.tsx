@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type ChainRow } from "./api";
+import { api, type ChainRow, type EM } from "./api";
 import { expectedMove } from "./indicators";
 
 export const expDate = (e: number) => {
@@ -13,6 +13,29 @@ const fmtExp = (e: number) => {
 };
 
 export type OptionsState = ReturnType<typeof useOptions>;
+
+export const EM_COLORS = ["#ff9800", "#00bcd4", "#e040fb"];
+
+/** Expected-move bands for ~1d / ~1w / ~1m expirations, refreshed every 2 min. */
+export function useExpectedMoves(symbol: string, enabled: boolean, price: number | undefined) {
+  const [moves, setMoves] = useState<EM[]>([]);
+  const [anchor, setAnchor] = useState<number | null>(null);
+  const rounded = price ? Number(price.toPrecision(3)) : undefined;
+  useEffect(() => {
+    setMoves([]);
+    if (!enabled || !rounded || !price) return;
+    let alive = true;
+    const run = () => api.em(symbol, price).then((r) => {
+      if (!alive) return;
+      setMoves(r.moves); setAnchor(r.price);
+    }).catch(() => alive && setMoves([]));
+    run();
+    const t = setInterval(run, 120000);
+    return () => { alive = false; clearInterval(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol, enabled, rounded]);
+  return { moves, anchor };
+}
 
 /** Loads expirations + chain for the chart symbol; refreshes chain every 30s. */
 export function useOptions(symbol: string, enabled: boolean, price: number | undefined) {
@@ -122,6 +145,7 @@ export function OptionsPanel({ o, price, onPickContract, onClose }: {
         </div>
       ) : null}
       {o.error && <div className="err">{o.error}</div>}
+      {o.chain.length > 2 && <IVSmile rows={o.chain} price={price} />}
       <div className="chain">
         <table>
           <thead>
@@ -160,4 +184,32 @@ function Side({ s, itm, onPick, reverse }: {
     <td key="a" className={`px ${cls}`} onClick={open}>{n(s?.ask)}</td>,
   ];
   return <>{reverse ? cells.reverse() : cells}</>;
+}
+
+/** IV by strike for calls / puts, current price marked. */
+function IVSmile({ rows, price }: { rows: ChainRow[]; price?: number }) {
+  const W = 500, H = 90, P = 22;
+  const pts = rows.filter((r) => (r.call?.iv ?? 0) > 0 || (r.put?.iv ?? 0) > 0);
+  if (pts.length < 3) return null;
+  const ks = pts.map((r) => r.strike);
+  const ivs = pts.flatMap((r) => [r.call?.iv, r.put?.iv]).filter((v): v is number => !!v && v > 0);
+  const kmin = Math.min(...ks), kmax = Math.max(...ks);
+  const vmin = Math.min(...ivs), vmax = Math.max(...ivs);
+  const x = (k: number) => P + ((k - kmin) / (kmax - kmin || 1)) * (W - 2 * P);
+  const y = (v: number) => H - 14 - ((v - vmin) / (vmax - vmin || 1)) * (H - 26);
+  const path = (side: "call" | "put") => pts.filter((r) => r[side]?.iv)
+    .map((r, i) => `${i ? "L" : "M"}${x(r.strike).toFixed(1)},${y(r[side]!.iv!).toFixed(1)}`).join("");
+  return (
+    <svg className="smile" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" role="img" aria-label="IV smile">
+      <text x={P} y={10} className="ax">IV smile · {(vmin * 100).toFixed(1)}–{(vmax * 100).toFixed(1)}%</text>
+      {price && price >= kmin && price <= kmax && (
+        <line x1={x(price)} x2={x(price)} y1={14} y2={H - 14} stroke="#ff9800" strokeDasharray="3 3" />
+      )}
+      <path d={path("call")} fill="none" stroke="#089981" strokeWidth={1.5} />
+      <path d={path("put")} fill="none" stroke="#f23645" strokeWidth={1.5} />
+      <text x={P} y={H - 2} className="ax">{kmin}</text>
+      <text x={W - P} y={H - 2} className="ax" textAnchor="end">{kmax}</text>
+      <text x={W - P} y={10} className="ax" textAnchor="end"><tspan fill="#089981">— call</tspan> <tspan fill="#f23645">— put</tspan></text>
+    </svg>
+  );
 }

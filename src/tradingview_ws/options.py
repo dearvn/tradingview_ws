@@ -90,3 +90,51 @@ def chain(underlying, expiration=None, strike_min=None, strike_max=None):
                        ("symbol", "bid", "ask", "theoPrice", "iv", "delta", "gamma", "theta",
                         "vega", "rho")}
     return [by_strike[k] for k in sorted(by_strike)]
+
+
+def expected_moves(underlying, price, targets=(1, 7, 30), width_pct=1.5):
+    """Expected move for the expirations closest to each target DTE (days).
+
+    Returns [{expiration, dte, atm_strike, atm_iv, em, label}] (unique expirations).
+    EM = price * ATM_IV * sqrt(DTE / 365).
+    """
+    import datetime as _dt
+    import math
+
+    now = _dt.datetime.now(_dt.timezone.utc)
+
+    def dte(e):
+        s = str(e)
+        d = _dt.datetime(int(s[:4]), int(s[4:6]), int(s[6:8]), 21, tzinfo=_dt.timezone.utc)
+        return (d - now).total_seconds() / 86400
+
+    exps = [e["expiration"] for e in expirations(underlying) if dte(e["expiration"]) > 0]
+    chosen = []
+    for t in targets:
+        if not exps:
+            break
+        e = min(exps, key=lambda x: abs(dte(x) - t))
+        if e not in chosen:
+            chosen.append(e)
+
+    out = []
+    for e in chosen:
+        rows = chain(underlying, e, price * (1 - width_pct / 100), price * (1 + width_pct / 100))
+        if not rows:
+            continue
+        # main series = root with most strikes
+        roots = {}
+        for r in rows:
+            roots[r["root"]] = roots.get(r["root"], 0) + 1
+        main = max(roots, key=roots.get)
+        rows = [r for r in rows if r["root"] == main]
+        atm = min(rows, key=lambda r: abs(r["strike"] - price))
+        ivs = [s["iv"] for s in (atm.get("call"), atm.get("put")) if s and s.get("iv")]
+        if not ivs:
+            continue
+        iv = sum(ivs) / len(ivs)
+        d = dte(e)
+        out.append({"expiration": e, "dte": round(d, 2), "atm_strike": atm["strike"], "atm_iv": iv,
+                    "em": price * iv * math.sqrt(max(d, 0.5) / 365),
+                    "label": f"{d:.0f}d" if d >= 1 else f"{d * 24:.0f}h"})
+    return out

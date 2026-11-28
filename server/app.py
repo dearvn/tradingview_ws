@@ -29,10 +29,13 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 import requests  # noqa: E402
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
+from pydantic import BaseModel  # noqa: E402
+from typing import Optional  # noqa: E402
 
 from tradingview_ws import TradingViewWs, get_user_from_session, load_env  # noqa: E402
 from tradingview_ws import options as tv_options  # noqa: E402
 from tradingview_ws.auth import TV_URL, USER_AGENT  # noqa: E402
+from server.alerts import AlertEngine, notify_channels, send_external  # noqa: E402
 
 load_env(os.path.join(ROOT, ".env"))
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -45,7 +48,7 @@ _user = {"value": None, "at": 0.0}
 QUOTE_FIELDS_UI = ("lp", "lp_time", "ch", "chp", "bid", "ask", "volume", "update_mode",
                    "current_session", "description", "exchange", "type", "pricescale",
                    "minmov", "currency_code", "short_name", "symbol", "received_at",
-                   "prev_close_price", "has_settlement")
+                   "prev_close_price", "has_settlement", "timezone")
 
 
 def get_user():
@@ -132,6 +135,28 @@ class Hub:
 
 
 hubs = {}
+clients = set()  # asyncio.Queue per browser socket
+LOOP = {"loop": None}
+
+
+def broadcast(msg):
+    """Thread-safe push to every connected browser."""
+    loop = LOOP["loop"]
+    if loop is None:
+        return
+    def _do():
+        for q in list(clients):
+            q.put_nowait(msg)
+    loop.call_soon_threadsafe(_do)
+
+
+alert_engine = AlertEngine(os.path.join(ROOT, "data", "alerts.json"), lambda: get_user(), broadcast)
+
+
+@app.on_event("startup")
+async def _startup():
+    LOOP["loop"] = asyncio.get_running_loop()
+    await asyncio.to_thread(alert_engine.start)
 
 
 def hub_key(kind, symbol, interval=None):
@@ -160,6 +185,7 @@ async def ws_endpoint(ws: WebSocket):
     await ws.accept()
     q = asyncio.Queue()
     mine = {}
+    clients.add(q)
 
     async def pump():
         while True:
@@ -197,6 +223,7 @@ async def ws_endpoint(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        clients.discard(q)
         sender.cancel()
         for hub in mine.values():
             release(hub, q)
@@ -253,6 +280,78 @@ def option_chain(symbol: str, expiration: int, price: float = None, width_pct: f
         lo, hi = price * (1 - width_pct / 100), price * (1 + width_pct / 100)
     return {"underlying": underlying,
             "rows": tv_options.chain(underlying, expiration, lo, hi)}
+
+
+_em_cache = {}
+
+
+@app.get("/api/options/em")
+def option_expected_moves(symbol: str, price: float):
+    """Expected move bands for ~1d / ~1w / ~1m expirations (cached 2 min)."""
+    key = (symbol.upper(), round(price, -1 if price > 1000 else 0))
+    hit = _em_cache.get(key)
+    if hit and time.time() - hit[0] < 120:
+        return hit[1]
+    underlying = tv_options.resolve_underlying(symbol.upper())
+    res = {"underlying": underlying, "price": price,
+           "moves": tv_options.expected_moves(underlying, price)}
+    _em_cache[key] = (time.time(), res)
+    return res
+
+
+# ---------------------------------------------------------------- alerts
+class AlertIn(BaseModel):
+    symbol: str
+    price: float
+    op: str = "cross"
+    note: str = ""
+    repeat: bool = False
+
+
+class AlertPatch(BaseModel):
+    price: Optional[float] = None
+    op: Optional[str] = None
+    note: Optional[str] = None
+    repeat: Optional[bool] = None
+    active: Optional[bool] = None
+
+
+@app.get("/api/alerts")
+def list_alerts(symbol: str = ""):
+    return alert_engine.list(symbol.upper() or None)
+
+
+@app.post("/api/alerts")
+def create_alert(a: AlertIn):
+    try:
+        return alert_engine.create(a.symbol, a.price, a.op, a.note, a.repeat)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.patch("/api/alerts/{alert_id}")
+def update_alert(alert_id: str, a: AlertPatch):
+    try:
+        return alert_engine.update(alert_id, **a.model_dump())
+    except KeyError:
+        raise HTTPException(404, "alert not found")
+
+
+@app.delete("/api/alerts/{alert_id}")
+def delete_alert(alert_id: str):
+    alert_engine.delete(alert_id)
+    return {"ok": True}
+
+
+@app.get("/api/notify")
+def notify_status():
+    return notify_channels()
+
+
+@app.post("/api/notify/test")
+def notify_test():
+    send_external("✅ tradingview_ws: kênh thông báo hoạt động")
+    return notify_channels()
 
 
 TA_PERIODS = ["1", "5", "15", "60", "240", "1D", "1W", "1M"]

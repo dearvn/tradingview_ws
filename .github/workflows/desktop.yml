@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14 # Apple Silicon
+          - os: macos-latest # Apple Silicon (macos-14 is no longer offered)
           - os: windows-latest
           # Intel Macs: add an Intel macOS runner here (e.g. `macos-15-intel`) if your account has one.
     runs-on: ${{ matrix.os }}

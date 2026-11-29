@@ -219,3 +219,7 @@ pytest tests/e2e                     # Playwright UI tests against a running ser
 ```
 
 Protocol notes were cross-checked with [Mathieu2301/Tradingview-API](https://github.com/Mathieu2301/Tradingview-API) (sessionid/sessionid_sign auth, `prodata` server, `request_more_data`, TA scanner).
+
+## Support
+
+If this project saves you time, you can support development on [Patreon](https://www.patreon.com/c/donaldit).

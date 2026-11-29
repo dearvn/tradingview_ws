@@ -8,6 +8,7 @@ import { uid, type Tool } from "./drawings";
 import { AlertsPanel, Toasts, useAlerts } from "./alerts";
 import { OptionsPanel, useExpectedMoves, useOptions } from "./options";
 import { SymbolSearch } from "./SymbolSearch";
+import { ProPanel, usePro } from "./pro";
 import { TopBar } from "./TopBar";
 import { Login } from "./Login";
 import { SettingsDialog, planLabel } from "./Settings";
@@ -167,6 +168,8 @@ function Workspace() {
     return () => clearTimeout(t);
   }, [ivInput]);
 
+  const pro = usePro();
+  const [proOpen, setProOpen] = useState(false);
   const activeRef = () => paneRefs.current[active.id];
   const tz = resolveTz(tzSel, undefined);
 
@@ -197,6 +200,8 @@ function Workspace() {
         <div className="sep" />
         <button className="tool" title={t("Remove all drawings")} aria-label={t("Remove all drawings")} onClick={() => activeRef()?.clearDrawings()}>🗑</button>
         <button className="tool" title={t("Reset view")} aria-label={t("Reset view")} onClick={() => activeRef()?.resetView()}>⟲</button>
+        {pro.panels.length > 0 && <><div className="sep" />
+          <button className={proOpen ? "tool on" : "tool"} title="Pro" aria-label="Pro" onClick={() => setProOpen(!proOpen)}>★</button></>}
       </div>
 
       <div className={`grid layout-${layout}`}>
@@ -235,6 +240,11 @@ function Workspace() {
         onSettings={() => setSettingsOpen(true)} />}
       {settingsOpen && <SettingsDialog onSession={setSession} toast={(text, kind) => al.toast({ text, kind })}
         onClose={() => { setSettingsOpen(false); save("settingsSeen", true); }} />}
+      {proOpen && pro.panels.length > 0 && (
+        <ProPanel panels={pro.panels} error={pro.error} onClose={() => setProOpen(false)}
+          ctx={{ symbol: active.symbol, price: () => activePrice ?? null, pickSymbol,
+            toast: (text, kind = "info") => al.toast({ text, kind }) }} />
+      )}
       <Toasts s={al} onSymbol={pickSymbol} />
       {search !== null && <SymbolSearch initial={search} onPick={pickSymbol} onClose={() => setSearch(null)} />}
     </div>

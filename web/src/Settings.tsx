@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type NotifyPatch, type Session, type Settings } from "./api";
+import { api, type NotifyPatch, type ProStatus, type Session, type Settings } from "./api";
 import { t } from "./i18n";
 
 const PLAN: Record<string, string> = {
@@ -36,6 +36,7 @@ export function SettingsDialog({ onClose, onSession, toast }: { onClose: () => v
         {loadErr && <div className="err">{loadErr}</div>}
         {!s && !loadErr && <div className="muted"><span className="spinner" /> {t("Loading…")}</div>}
         {s && <>
+          <ProSection toast={toast} />
           <SessionSection s={s} update={update} toast={toast} />
           <NotifySection s={s} update={update} toast={toast} />
           <div className={s.storage === "file" ? "settings-foot warn-text" : "settings-foot muted"}>
@@ -195,6 +196,78 @@ function NotifySection({ s, update, toast }: { s: Settings; update: (n: Settings
           </span>
         </div>
       </form>
+    </section>
+  );
+}
+
+function ProSection({ toast }: { toast: Toast }) {
+  const [p, setP] = useState<ProStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [confirmOut, setConfirmOut] = useState(false);
+  const run = async (fn: () => Promise<ProStatus>) => {
+    setBusy(true); setErr("");
+    try { setP(await fn()); } catch (x) { setErr(String((x as Error).message ?? x)); } finally { setBusy(false); }
+  };
+  useEffect(() => { api.pro().then(setP).catch((x) => setErr(String(x.message ?? x))); }, []);
+  // while a sign-in code is pending, poll until the server-side poller finishes
+  const pending = !!p?.pending;
+  useEffect(() => {
+    if (!pending) return;
+    const iv = setInterval(() => api.pro().then((n) => {
+      setP(n);
+      if (!n.pending && n.signed_in) toast(t("Signed in to Pro as {u}", { u: n.name ?? "?" }), "info");
+    }).catch(() => {}), 2000);
+    return () => clearInterval(iv);
+  }, [pending, toast]);
+  useEffect(() => {
+    if (!confirmOut) return;
+    const tm = setTimeout(() => setConfirmOut(false), 4000);
+    return () => clearTimeout(tm);
+  }, [confirmOut]);
+  const logout = () => {
+    if (!confirmOut) { setConfirmOut(true); return; }
+    setConfirmOut(false); run(api.proLogout);
+  };
+  const openPage = (page: "account" | "activate") => api.proOpen(page).catch((x) => setErr(String(x.message ?? x)));
+  if (!p) return null;
+  const date = (ts: number | null) => ts ? new Date(ts * 1000).toLocaleDateString() : "";
+
+  return (
+    <section className="settings-sec">
+      <h3>Pro</h3>
+      {!p.available && <p className="small muted">{t("Pro sign-in is not available in this build yet.")}</p>}
+      {p.available && !p.signed_in && !p.pending && <>
+        <p className="small muted">{t("Pro features (GEX levels, setup scanner, IV term structure, alert templates), the private Discord channel and invite-only indicators.")}</p>
+        <div className="settings-actions">
+          <button className="primary" disabled={busy} onClick={() => run(api.proLogin)}>{busy ? t("Opening…") : t("Sign in with your Pro account")}</button>
+        </div>
+      </>}
+      {p.pending && (
+        <div className="account">
+          <span>{t("Approve this code in your browser:")} <b className="mono">{p.pending.user_code}</b>
+            <div className="small muted"><span className="spinner" /> {t("Waiting for approval…")} · <button type="button" className="link" onClick={() => openPage("activate")}>{t("Open the page again")}</button></div></span>
+          <span className="account-actions"><button className="chip" onClick={() => run(api.proCancel)}>{t("Cancel")}</button></span>
+        </div>
+      )}
+      {p.signed_in && (
+        <div className={p.active ? "account ok" : "account"}>
+          <span className="avatar" aria-hidden="true">{(p.name ?? "?").slice(0, 1).toUpperCase()}</span>
+          <span><b>{p.name}</b> <span className={p.active ? "badge ok" : "badge warn"}>{p.active ? t("Pro active") : t("Not subscribed")}</span>
+            {p.active && p.period_end && <div className="small muted">{t("renews {d}", { d: date(p.period_end) })}</div>}</span>
+          <span className="account-actions">
+            <button className="chip" disabled={busy} onClick={() => run(api.proRefresh)}>{t("Refresh")}</button>
+            <button className={confirmOut ? "chip danger armed" : "chip danger"} onClick={logout}>{confirmOut ? t("Click again to sign out") : t("Sign out")}</button>
+          </span>
+        </div>
+      )}
+      {p.signed_in && p.account_url && (
+        <div className="small"><button type="button" className="link" onClick={() => openPage("account")}>{p.active ? t("Account") : t("Subscribe / manage billing")} ↗</button></div>
+      )}
+      {p.active && <div className="small muted">{p.module.name
+        ? (p.module.error ? <span className="warn-text">{p.module.error}</span> : t("Pro module {v} loaded", { v: p.module.version ?? "" }))
+        : t("Pro module not installed yet — it will be offered as a download.")}</div>}
+      {(err || p.error) && <div className="err">{err || p.error}</div>}
     </section>
   );
 }

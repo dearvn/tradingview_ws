@@ -6,7 +6,7 @@ Data dir (alerts, drawings, IV history, logs, launch info):
     Linux    ~/.local/share/TradingViewWS
     override TVWS_DATA_DIR=/some/path
 
-Secrets (TradingView sessionid/sessionid_sign, Telegram, Discord) are stored as ONE
+Secrets (TradingView sessionid/sessionid_sign, Telegram, Discord, Pro sign-in) are stored as ONE
 JSON blob in the macOS Keychain / Windows Credential Manager / Secret Service via
 `keyring`. Only when no OS backend exists (headless Linux, CI) does it fall back to
 <data dir>/secrets.json with 0600 permissions; GET /api/settings reports which one is used.
@@ -30,7 +30,8 @@ APP_NAME = "TradingViewWS"
 KEYRING_SERVICE = "tradingview_ws"
 KEYRING_USER = "secrets"
 
-SECRET_KEYS = ("tv_sessionid", "tv_sessionid_sign", "telegram_bot_token", "telegram_chat_id", "discord_webhook_url")
+SECRET_KEYS = ("tv_sessionid", "tv_sessionid_sign", "telegram_bot_token", "telegram_chat_id", "discord_webhook_url",
+               "pro_refresh_token", "pro_license")
 ENV_NAMES = {"tv_sessionid": "TV_SESSIONID", "tv_sessionid_sign": "TV_SESSIONID_SIGN",
              "telegram_bot_token": "TELEGRAM_BOT_TOKEN", "telegram_chat_id": "TELEGRAM_CHAT_ID",
              "discord_webhook_url": "DISCORD_WEBHOOK_URL"}

@@ -39,6 +39,7 @@ from .core import (DATA, LOOP, ROOT, SECRETS, JsonStore, broadcast, clear_sessio
 from .alerts import AlertEngine, notify_channels, send_external
 from .hubs import acquire, hub_key, hubs, release
 from .ivhistory import IVHistory
+from . import pro as pro_mod
 
 from tradingview_ws import options as tv_options  # noqa: E402
 from tradingview_ws.auth import TV_URL, USER_AGENT, TradingViewAuthError  # noqa: E402
@@ -49,6 +50,7 @@ app = FastAPI(title="tradingview_ws chart server")
 alert_engine = AlertEngine(os.path.join(DATA, "alerts.json"), lambda: get_user(), broadcast)
 drawing_store = JsonStore(os.path.join(DATA, "drawings.json"), {})
 iv_history = IVHistory()
+pro = pro_mod.Pro(SECRETS, on_change=lambda st: broadcast({"type": "pro", "status": st}))
 STARTED = time.time()
 
 # ------------------------------------------------------------------ auth
@@ -96,6 +98,7 @@ async def _startup():
                     "(opens the browser logged in) or set APP_TOKEN.")
     await asyncio.to_thread(alert_engine.start)
     iv_history.start()
+    pro.start()
 
 
 # ------------------------------------------------------------------ websocket
@@ -448,6 +451,71 @@ def notify_test():
     send_external("✅ tradingview_ws: notification channel works")
     return notify_channels()
 
+
+# ------------------------------------------------------------------ Pro membership (see server/pro.py)
+def _pro_call(fn):
+    try:
+        return fn()
+    except pro_mod.CloudError as e:
+        raise HTTPException(503 if e.code in ("network", "unavailable") else 502, str(e))
+
+
+@app.get("/api/pro")
+def pro_status():
+    return pro.status()
+
+
+@app.post("/api/pro/login")
+def pro_login():
+    return _pro_call(pro.start_login)
+
+
+@app.delete("/api/pro/login")
+def pro_cancel_login():
+    pro.cancel_login()
+    return pro.status()
+
+
+class ProOpenIn(BaseModel):
+    page: str  # "account" | "activate"
+
+
+@app.post("/api/pro/open")
+def pro_open(body: ProOpenIn):
+    if body.page not in ("account", "activate"):
+        raise HTTPException(400, "unknown page")
+    try:
+        return {"url": pro.open_page(body.page)}
+    except pro_mod.CloudError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/api/pro/refresh")
+def pro_refresh():
+    return _pro_call(pro.refresh)
+
+
+@app.post("/api/pro/logout")
+def pro_logout():
+    return pro.logout()
+
+
+@app.post("/api/pro/module/update")
+def pro_module_update():
+    if not pro.has("pro"):
+        raise HTTPException(402, "Pro membership required")
+    try:
+        pro_modules.sync()
+    except (pro_mod.CloudError, requests.RequestException) as e:
+        raise HTTPException(502, str(e))
+    return pro.status()
+
+
+# private Pro module: own sub-app at /api/pro/x, mounted before the catch-all static mount below
+pro_modules = pro_mod.ModuleManager(pro, pro_mod.Context(
+    pro, DATA, get_user, broadcast, services={"iv_history": iv_history, "options": tv_options, "alerts": alert_engine}))
+app.mount(pro_mod.Context.PREFIX, pro_modules)
+pro_modules.load()
 
 DIST = os.path.join(ROOT, "web", "dist")
 if os.path.isdir(DIST):

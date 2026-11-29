@@ -185,6 +185,26 @@ const vi: Record<string, string> = {
   "Save": "Lưu",
   "Notification settings saved": "Đã lưu cài đặt thông báo",
   "+ Telegram / Discord": "+ Telegram / Discord",
+  // Pro membership
+  "Pro features (GEX levels, setup scanner, IV term structure, alert templates), the private Discord channel and invite-only indicators.":
+    "Tính năng Pro (mức GEX, quét setup, cấu trúc IV, mẫu cảnh báo), kênh Discord riêng và indicator invite-only.",
+  "Sign in with your Pro account": "Đăng nhập tài khoản Pro",
+  "Opening…": "Đang mở…",
+  "Approve this code in your browser:": "Xác nhận mã này trong trình duyệt:",
+  "Open the page again": "Mở lại trang",
+  "Waiting for approval…": "Đang chờ xác nhận…",
+  "Pro active": "Pro đang hoạt động",
+  "Not subscribed": "Chưa đăng ký",
+  "renews {d}": "gia hạn {d}",
+  "Subscribe / manage billing": "Đăng ký / quản lý thanh toán",
+  "Account": "Tài khoản",
+  "Refresh": "Làm mới",
+  "Sign out": "Đăng xuất",
+  "Click again to sign out": "Bấm lần nữa để đăng xuất",
+  "Pro module {v} loaded": "Đã nạp module Pro {v}",
+  "Pro module not installed yet — it will be offered as a download.": "Chưa cài module Pro — sẽ có bản tải về.",
+  "Pro sign-in is not available in this build yet.": "Bản này chưa hỗ trợ đăng nhập Pro.",
+  "Signed in to Pro as {u}": "Đã đăng nhập Pro: {u}",
 };
 
 const DICTS: Record<Lang, Record<string, string>> = { en: {}, vi };

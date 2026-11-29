@@ -246,3 +246,6 @@ kbd { font-size: 10px; color: var(--muted); border: 1px solid var(--border); bor
 @media (max-width: 520px) { .account { flex-wrap: wrap; } .account-actions { margin-left: 0; } }
 .disclaimer { margin: 2px 0 0; line-height: 1.4; }
 .chip.danger.armed { background: #f2364533; border-color: #f23645; color: #ff6b78; }
+button.link { background: none; border: 0; padding: 0; color: var(--accent, #2962ff); cursor: pointer; font: inherit; text-decoration: underline; }
+.pro-panel { left: 56px; bottom: 44px; width: min(720px, calc(100vw - 72px)); max-height: 60%; display: flex; flex-direction: column; padding: 8px; gap: 6px; }
+.pro-panel .pro-body { overflow: auto; min-height: 120px; }

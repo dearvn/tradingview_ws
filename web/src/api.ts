@@ -47,6 +47,15 @@ export type Settings = {
   storage: "keychain" | "credential_manager" | "secret_service" | "file";
   data_dir: string;
 };
+/** Pro membership (cloud account). The license itself never reaches the browser. */
+export type ProStatus = {
+  available: boolean; signed_in: boolean; active: boolean;
+  name: string | null; plan: string | null; status: string | null; features: string[];
+  license_expires: number | null; period_end: number | null;
+  pending: { user_code: string; uri: string; expires_in: number } | null;
+  error: string | null; account_url: string | null;
+  module: { name: string | null; version: string | null; error: string | null; ui: string | null };
+};
 export type NotifyPatch = { telegram_bot_token?: string; telegram_chat_id?: string; discord_webhook_url?: string };
 
 export type StreamState = "connecting" | "connected" | "reconnecting" | "auth_error" | "stopped";
@@ -60,7 +69,8 @@ export type Msg =
 export type ServerEvent =
   | { type: "alerts"; symbol: string; alerts: Alert[] }
   | { type: "alert_fired"; alert: Alert; price: number; text: string }
-  | { type: "drawings"; symbol: string; drawings: unknown[]; client: string };
+  | { type: "drawings"; symbol: string; drawings: unknown[]; client: string }
+  | { type: "pro"; status: ProStatus };
 
 /** Fired when the server answers 401 (no/expired per-launch token cookie). */
 export const authEvents = new EventTarget();
@@ -112,6 +122,12 @@ export const api = {
   ivHistory: (symbol: string, days = 30) => getJson<IVHistory>(`/api/options/iv_history?symbol=${encodeURIComponent(symbol)}&days=${days}`),
   notify: () => getJson<{ telegram: boolean; discord: boolean }>("/api/notify"),
   notifyTest: () => send<{ telegram: boolean; discord: boolean }>("POST", "/api/notify/test"),
+  pro: () => getJson<ProStatus>("/api/pro"),
+  proLogin: () => send<ProStatus>("POST", "/api/pro/login"),
+  proCancel: () => send<ProStatus>("DELETE", "/api/pro/login"),
+  proOpen: (page: "account" | "activate") => send<{ url: string }>("POST", "/api/pro/open", { page }),
+  proRefresh: () => send<ProStatus>("POST", "/api/pro/refresh"),
+  proLogout: () => send<ProStatus>("POST", "/api/pro/logout"),
   chain: (symbol: string, expiration: number, price?: number, widthPct = 5) =>
     getJson<{ underlying: string; rows: ChainRow[] }>(
       `/api/options/chain?symbol=${encodeURIComponent(symbol)}&expiration=${expiration}` +

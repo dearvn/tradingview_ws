@@ -58,12 +58,47 @@ export type ProStatus = {
 };
 export type NotifyPatch = { telegram_bot_token?: string; telegram_chat_id?: string; discord_webhook_url?: string };
 
+// ---------------------------------------------------------------- the user's own TradingView content
+/** A Pine study on a pane: private (USER;…), invite-only/published (PUB;…) or built-in (STD;…). */
+export type StudyRef = { uid: string; id: string; version: string; name: string; inputs: Record<string, unknown>; hidden?: boolean };
+export type StudyPlot = {
+  id: string; col: number; title: string; hidden: boolean;
+  kind: "line" | "histogram" | "area" | "step" | "circles" | "cross" | "columns" | "shape" | "char" | "arrow"
+    | "colorer" | "bar_colorer" | "bg_colorer" | "alert" | "other";
+  color?: string; width?: number; dashed?: boolean; base?: number;
+  shape?: string; location?: string; text?: string; char?: string; textColor?: string;
+  target?: string; colors?: Record<string, string>; type?: string;
+};
+export type StudySpec = { title: string; overlay: boolean; plots: StudyPlot[]; unsupported: string[]; graphics: string[]; rgb?: boolean };
+/** Pine drawings (label/box/line/table), already mapped to time + CSS colors by the server. */
+export type StudyLabel = { id: number; t: number; y: number; yl: string; text: string; style: string; size: string;
+  color: string | null; textColor: string | null; align: string; tooltip: string };
+export type StudyBox = { id: number; t1: number; t2: number; y1: number; y2: number; border: string | null; bg: string | null;
+  width: number; style: string; extend: string; text: string; textColor: string | null; textSize: string; valign: string; halign: string };
+export type StudyLine = { id: number; t1: number; y1: number; t2: number; y2: number; color: string | null; width: number; style: string; extend: string };
+export type StudyTableCell = { row: number; col: number; text: string; color: string | null; bg: string | null; halign: string; valign: string;
+  size: string; width: number | null; height: number | null; colspan: number; rowspan: number; tooltip: string };
+export type StudyTable = { id: number; pos: string; rows: number; cols: number; bg: string | null; frame: string | null; frameWidth: number;
+  border: string | null; borderWidth: number; cells: StudyTableCell[] };
+export type StudyGraphics = { labels: StudyLabel[]; boxes: StudyBox[]; lines: StudyLine[]; tables: StudyTable[]; skipped: Record<string, number> };
+export type StudyInput = { id: string; name: string; type: string; value: unknown; options?: unknown[]; min?: number; max?: number; step?: number };
+/** [time, plot values in spec column order (null = na)] */
+export type StudyRow = (number | null)[];
+export type TvScript = { id: string; name: string; version: string; kind: string; access: string | null; source: "saved" | "published" };
+export type TvLayoutItem = { id: number; url: string; name: string; symbol: string; interval: string; modified: number | null };
+export type TvLayoutChart = { symbol: string; interval: string; style: number | null; chart_id: string | null;
+  studies: { id: string; version: string; inputs: Record<string, unknown>; title: string; visible: boolean }[]; skipped: string[] };
+export type TvLayout = { name: string; layout: string; charts: TvLayoutChart[] };
+
 export type StreamState = "connecting" | "connected" | "reconnecting" | "auth_error" | "stopped";
 export type Msg =
   | { type: "history" | "bar"; key: string; bars: Bar[] }
   | { type: "quote"; key: string; quote: Quote }
   | { type: "status"; key: string; state: StreamState; detail: string }
-  | { type: "error"; key: string; message: string };
+  | { type: "error"; key: string; message: string }
+  | { type: "study_meta"; key: string; spec: StudySpec; inputs: StudyInput[] }
+  | { type: "study_history" | "study_update"; key: string; rows: StudyRow[] }
+  | { type: "study_graphics"; key: string; graphics: StudyGraphics };
 
 /** Server-wide events (not tied to a subscription). */
 export type ServerEvent =
@@ -128,6 +163,9 @@ export const api = {
   proOpen: (page: "account" | "activate") => send<{ url: string }>("POST", "/api/pro/open", { page }),
   proRefresh: () => send<ProStatus>("POST", "/api/pro/refresh"),
   proLogout: () => send<ProStatus>("POST", "/api/pro/logout"),
+  tvScripts: () => getJson<TvScript[]>("/api/tv/scripts"),
+  tvLayouts: () => getJson<TvLayoutItem[]>("/api/tv/layouts"),
+  tvLayout: (url: string) => getJson<TvLayout>(`/api/tv/layouts/${encodeURIComponent(url)}`),
   chain: (symbol: string, expiration: number, price?: number, widthPct = 5) =>
     getJson<{ underlying: string; rows: ChainRow[] }>(
       `/api/options/chain?symbol=${encodeURIComponent(symbol)}&expiration=${expiration}` +
@@ -136,6 +174,16 @@ export const api = {
 
 export const barsKey = (symbol: string, interval: string) => `bars|${symbol}|${interval}`;
 export const quoteKey = (symbol: string) => `quote|${symbol}|`;
+const stable = (o: Record<string, unknown>) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
+/** FNV-1a: short fingerprint of the inputs (keys must stay short - the server caps them at 300 chars). */
+function fnv(s: string) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(36);
+}
+/** Client-side name of a study subscription (the server maps it to its own hub). */
+export const studyKey = (symbol: string, interval: string, s: StudyRef) =>
+  `study|${s.uid}|${symbol}|${interval}|${s.id}|${s.version}|${fnv(stable(s.inputs))}`; // per pane: each pane gets its own replay
 
 /** One browser websocket, auto-reconnect, re-subscribes everything on reconnect. */
 class Stream {

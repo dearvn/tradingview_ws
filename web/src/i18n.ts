@@ -9,6 +9,27 @@ export const LANGS = [["en", "English"], ["vi", "Tiếng Việt"]] as const;
 export type Lang = (typeof LANGS)[number][0];
 
 const vi: Record<string, string> = {
+  // my TradingView (layouts + private indicators)
+  "My TradingView": "TradingView của tôi",
+  "Chart layouts": "Layout chart",
+  "Search your layouts": "Tìm layout của bạn",
+  "Search your indicators": "Tìm chỉ báo của bạn",
+  "Opens the layout's symbol, interval and your indicators with their saved settings.": "Mở đúng mã, khung thời gian và các chỉ báo của bạn với thông số đã lưu.",
+  "Adds the indicator to {sym}. It runs on TradingView with your account, the code stays private.": "Thêm chỉ báo vào {sym}. Chỉ báo chạy trên TradingView bằng tài khoản của bạn, mã nguồn vẫn được giữ kín.",
+  "This layout has no chart to open": "Layout này không có chart nào để mở",
+  "Nothing found": "Không tìm thấy",
+  "strategy": "strategy",
+  "published": "công khai",
+  "invite-only": "invite-only",
+  "private": "riêng tư",
+  "Added {name} to {sym}": "Đã thêm {name} vào {sym}",
+  "Opened {name}": "Đã mở {name}",
+  "{n} more charts not shown (max 4)": "còn {n} chart không hiển thị (tối đa 4)",
+  "Indicator": "Chỉ báo",
+  "Not drawn yet: {x}": "Chưa vẽ được: {x}",
+  "＋ My TradingView indicators…": "＋ Chỉ báo TradingView của tôi…",
+  "Private, invite-only and built-in indicators from your account": "Chỉ báo riêng, invite-only và có sẵn trong tài khoản của bạn",
+  "Open a chart layout saved on TradingView": "Mở layout chart đã lưu trên TradingView",
   // login
   "This page needs the access token of the running app. Open it with ./scripts/run.sh open (logs you in automatically), or paste the token from launch.json.":
     "Trang này cần mã truy cập của app đang chạy. Mở bằng ./scripts/run.sh open (tự đăng nhập), hoặc dán token trong launch.json.",

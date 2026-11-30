@@ -1,11 +1,13 @@
 """One upstream TradingView stream per (bars|quote, symbol, interval), fanned out to browsers."""
 
 import asyncio
+import hashlib
+import json
 import logging
 import threading
 import time
 
-from tradingview_ws import TradingViewWs
+from tradingview_ws import TradingViewWs, pine
 
 from .core import get_user, session_cookies, session_listeners
 
@@ -18,9 +20,14 @@ QUOTE_FIELDS_UI = ("lp", "lp_time", "ch", "chp", "bid", "ask", "volume", "update
 
 
 class Hub:
-    def __init__(self, key, kind, symbol, interval=None, candles=1000):
+    def __init__(self, key, kind, symbol, interval=None, candles=1000, study=None):
         self.key, self.kind, self.symbol = key, kind, symbol
         self.interval, self.candles = interval, candles
+        self.study = study  # {"id", "version", "inputs"} for kind == "study"
+        self.meta = None  # study_meta message, replayed first
+        self.graphics = None  # last study_graphics message
+        self._resolve_color = None
+        self._study_full = True
         self.subscribers = set()  # asyncio.Queue
         self.loop = asyncio.get_running_loop()
         self.last = None  # last data message, replayed to late subscribers
@@ -40,8 +47,19 @@ class Hub:
 
     def _broadcast(self, msg):
         t = msg["type"]
-        if t in ("history", "quote"):
+        if t in ("history", "quote", "study_history"):
             self.last = msg
+        elif t == "study_meta":
+            self.meta = msg
+        elif t == "study_graphics":
+            self.graphics = msg
+        elif t == "study_update" and self.last and self.last["type"] == "study_history":
+            rows = self.last["rows"]
+            for r in msg["rows"]:
+                if rows and rows[-1][0] == r[0]:
+                    rows[-1] = r
+                elif not rows or rows[-1][0] < r[0]:
+                    rows.append(r)
         elif t == "bar" and self.last and self.last["type"] == "history":
             bars = self.last["bars"]
             for b in msg["bars"]:
@@ -57,6 +75,7 @@ class Hub:
     def _on_status(self, state, detail):
         if state == "connected":
             self._prev_len = 0  # a reconnect re-sends full history
+            self._study_full = True
         self._emit({"type": "status", "key": self.key, "state": state, "detail": detail})
 
     @staticmethod
@@ -79,18 +98,52 @@ class Hub:
         self.last_data_at = time.time()
         self._emit({"type": "quote", "key": self.key, "quote": {k: q.get(k) for k in QUOTE_FIELDS_UI}})
 
+    def _on_study(self, rows, changed, bars, graphics_changed=False):
+        self.last_data_at = time.time()
+        # TradingView adds warm-up rows dated before the first bar; on the chart they would add time
+        # points the bar series doesn't have and shift every time->x mapping
+        first = int(bars[0]["datetime"]) if bars else None
+        if self._study_full or len(changed) > 3:
+            self._study_full = False
+            self._emit({"type": "study_history", "key": self.key,
+                        "rows": pine.parse_rows([{"v": rows[t]} for t in sorted(rows) if first is None or t >= first])})
+            graphics_changed = True  # history rebuilt: bar indexes may have moved
+        elif changed:
+            self._emit({"type": "study_update", "key": self.key,
+                        "rows": pine.parse_rows([{"v": rows[t]} for t in sorted(changed)])})
+        if graphics_changed and self._resolve_color:
+            tv = self.tv
+            self._emit({"type": "study_graphics", "key": self.key,
+                        "graphics": pine.graphics_snapshot(tv.study_graphics, self._resolve_color, tv.bar_times, tv.bar_hl)})
+
+    def _run_study(self):
+        sid, sign = session_cookies()
+        st = self.study
+        meta = pine.script_meta(st["id"], st.get("version"), sid, sign)
+        self._resolve_color = pine.color_resolver(meta)
+        self._emit({"type": "study_meta", "key": self.key, "spec": pine.build_spec(meta),
+                    "inputs": pine.inputs_list(meta)})
+        params = pine.study_params(st["id"], meta, st.get("inputs"))
+        self.tv.realtime_study(self.interval, self.candles, params, self._on_study)
+
     def _run(self):
         try:
             if self.kind == "bars":
                 self.tv.realtime_bar_chart(self.interval, self.candles, self._on_bars)
+            elif self.kind == "study":
+                self._run_study()
             else:
                 self.tv.realtime_quote(self._on_quote)
         except Exception as e:  # bad symbol etc.
             log.exception("hub %s failed", self.key)
             self._emit({"type": "error", "key": self.key, "message": str(e)})
 
+    def replay(self):
+        """Messages a late subscriber needs: status, study spec, last full snapshot."""
+        return [m for m in (self.status, self.meta, self.last, self.graphics) if m]
+
     def more(self, count):
-        if self.kind == "bars":
+        if self.kind in ("bars", "study"):
             self.tv.fetch_more(count)
 
     def stop(self):
@@ -105,15 +158,23 @@ class Hub:
 hubs = {}
 
 
-def hub_key(kind, symbol, interval=None):
-    return f"{kind}|{symbol}|{interval or ''}"
+def study_hash(study):
+    """Short stable id of (script, version, inputs) - part of the study hub key."""
+    raw = json.dumps([study.get("id"), str(study.get("version") or "last"), study.get("inputs") or {}],
+                     sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(raw.encode()).hexdigest()[:12]
 
 
-def acquire(kind, symbol, interval=None, candles=1000):
-    key = hub_key(kind, symbol, interval)
+def hub_key(kind, symbol, interval=None, study=None):
+    key = f"{kind}|{symbol}|{interval or ''}"
+    return f"{key}|{study_hash(study)}" if kind == "study" else key
+
+
+def acquire(kind, symbol, interval=None, candles=1000, study=None):
+    key = hub_key(kind, symbol, interval, study)
     hub = hubs.get(key)
     if hub is None:
-        hub = hubs[key] = Hub(key, kind, symbol, interval, candles)
+        hub = hubs[key] = Hub(key, kind, symbol, interval, candles, study)
         log.info("open %s (%d hubs)", key, len(hubs))
     return hub
 

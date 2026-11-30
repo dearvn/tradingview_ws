@@ -1,4 +1,4 @@
-import { forwardRef, useMemo } from "react";
+import { forwardRef, useMemo, type ReactNode } from "react";
 import type { Bar, Quote } from "../api";
 import { IND_COLORS, ivLabel, type Ind } from "./types";
 import { t } from "../i18n";
@@ -7,8 +7,8 @@ type TA = Record<string, { All: number | null; MA: number | null; Other: number 
 
 export const Legend = forwardRef<HTMLDivElement, {
   symbol: string; interval: string; quote: Quote; bar: Bar | null; bars: Bar[]; lastPx?: number; decimals: number;
-  ind: Ind; ta: TA | null; onBack: (() => void) | null; showSymbol: boolean; onSymbolClick: () => void;
-}>(function Legend({ symbol, interval, quote, bar, bars, lastPx, decimals, ind, ta, onBack, showSymbol, onSymbolClick }, ref) {
+  ind: Ind; ta: TA | null; onBack: (() => void) | null; showSymbol: boolean; onSymbolClick: () => void; extra?: ReactNode;
+}>(function Legend({ symbol, interval, quote, bar, bars, lastPx, decimals, ind, ta, onBack, showSymbol, onSymbolClick, extra }, ref) {
   const prevClose = useMemo(() => {
     if (!bar) return undefined;
     const i = bars.findIndex((x) => x.time === bar.time);
@@ -65,6 +65,7 @@ export const Legend = forwardRef<HTMLDivElement, {
         {taVal !== null && <span className={`badge ${taVal > 0.1 ? "ok" : taVal < -0.1 ? "bad" : ""}`} title="TradingView technical rating">TA {t(taLabel(taVal))}</span>}
       </div>
       {inds.length > 0 && <div className="row inds">{inds.map(([l, c]) => <span key={l} style={{ color: c }}>{l}</span>)}</div>}
+      {extra}
     </div>
   );
 });

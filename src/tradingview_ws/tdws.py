@@ -65,6 +65,10 @@ def generate_session(prefix):
     return prefix + "".join(random.choice(string.ascii_lowercase) for _ in range(12))
 
 
+class StudyError(Exception):
+    """TradingView refused to run a study (bad script, no access, plan limit)."""
+
+
 class TradingViewWs:
     """
     ticker:  "ES", "BTCUSDT", ... or a full symbol id "CME_MINI:ES1!" (skips search)
@@ -191,8 +195,9 @@ class TradingViewWs:
         ws = create_connection(
             self.ws_url,
             header=[f"Origin: {TV_URL}", f"User-Agent: {USER_AGENT}"],
-            timeout=60,
+            timeout=15,  # a stuck handshake should retry quickly, not after a minute
         )
+        ws.settimeout(60)  # reads: TradingView sends a heartbeat every few seconds
         self.send_message(ws, "set_auth_token", [self.token])
         return ws
 
@@ -320,16 +325,7 @@ class TradingViewWs:
         self.symbol_id = self.get_symbol_id(self.ticker, self.market)
 
         def setup(ws):
-            chart_session = generate_session("cs_")
-            self._chart_session = chart_session
-            self.datas = []  # resync full history after reconnect
-            self.send_message(ws, "chart_create_session", [chart_session, ""])
-            self.send_message(ws, "switch_timezone", [chart_session, "Etc/UTC"])
-            symbol = json.dumps({"symbol": self.symbol_id, "adjustment": "splits",
-                                 "session": "extended"}, separators=(",", ":"))
-            self.send_message(ws, "resolve_symbol", [chart_session, "symbol_1", "=" + symbol])
-            self.send_message(ws, "create_series",
-                              [chart_session, "s1", "s1", "symbol_1", str(interval), total_candle])
+            self._open_series(ws, interval, total_candle)
 
         def handle(msg, cb):
             if msg["m"] in ("timescale_update", "du"):
@@ -341,6 +337,75 @@ class TradingViewWs:
             elif msg["m"] == "symbol_error":
                 raise ValueError(f"symbol_error (bad symbol, not retried): {msg['p']}")
             elif msg["m"] == "series_error":
+                log.error("series_error: %s", msg["p"])
+
+        self._run(setup, handle, callback)
+
+    def _open_series(self, ws, interval, total_candle):
+        chart_session = generate_session("cs_")
+        self._chart_session = chart_session
+        self.datas = []  # resync full history after reconnect
+        self.send_message(ws, "chart_create_session", [chart_session, ""])
+        self.send_message(ws, "switch_timezone", [chart_session, "Etc/UTC"])
+        symbol = json.dumps({"symbol": self.symbol_id, "adjustment": "splits",
+                             "session": "extended"}, separators=(",", ":"))
+        self.send_message(ws, "resolve_symbol", [chart_session, "symbol_1", "=" + symbol])
+        self.send_message(ws, "create_series",
+                          [chart_session, "s1", "s1", "symbol_1", str(interval), total_candle])
+        return chart_session
+
+    # ----------------------------------------------------------------- study
+    def realtime_study(self, interval, total_candle, params, callback):
+        """Run a Pine script (private, invite-only or built-in) on the bar series.
+
+        params: ``pine.study_params(...)`` (compiled IL + inputs).
+        callback(rows, changed, bars, graphics_changed): ``rows`` = every study row ``{time: [time, p0, p1, …]}``
+        (raw values, 1e100 = na), ``changed`` = the times in this update, ``bars`` = merged OHLCV,
+        ``graphics_changed`` = the script's drawings (``self.study_graphics``) changed.
+        ``self.bar_times`` / ``self.bar_hl`` map series bar indexes to time / (high, low) for those drawings.
+        Raises StudyError (not retried) when TradingView rejects the script.
+        """
+        from .pine import Graphics
+        self.symbol_id = self.get_symbol_id(self.ticker, self.market)
+        self.study_rows = {}
+        self.study_graphics = Graphics()
+        self.bar_times, self.bar_hl = {}, {}
+
+        def setup(ws):
+            cs = self._open_series(ws, interval, total_candle)
+            self.study_rows = {}
+            self.study_graphics = Graphics()
+            self.bar_times, self.bar_hl = {}, {}
+            self.send_message(ws, "create_study", [cs, "st1", "st1", "s1", "Script@tv-scripting-101!", params])
+
+        def handle(msg, cb):
+            m = msg["m"]
+            if m in ("timescale_update", "du"):
+                data = msg["p"][1] if len(msg["p"]) > 1 and isinstance(msg["p"][1], dict) else {}
+                bars = (data.get("s1") or {}).get("s") or []
+                if bars:
+                    self._merge_bars(bars)
+                    for b in bars:
+                        v = b.get("v") or []
+                        if "i" in b and len(v) >= 4:
+                            self.bar_times[b["i"]] = int(v[0])
+                            self.bar_hl[b["i"]] = (v[2], v[3])
+                st = data.get("st1") or {}
+                changed = []
+                for r in st.get("st") or []:
+                    v = r.get("v") or []
+                    if v:
+                        t = int(v[0])
+                        self.study_rows[t] = v
+                        changed.append(t)
+                g_changed = self.study_graphics.apply(st.get("ns"))
+                if changed or g_changed:
+                    cb(self.study_rows, changed, self.datas, g_changed)
+            elif m == "study_error":
+                raise StudyError(f"study_error: {msg['p'][3] if len(msg['p']) > 3 else msg['p']}")
+            elif m == "symbol_error":
+                raise ValueError(f"symbol_error (bad symbol, not retried): {msg['p']}")
+            elif m == "series_error":
                 log.error("series_error: %s", msg["p"])
 
         self._run(setup, handle, callback)

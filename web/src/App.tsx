@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, authEvents, loginFromUrl, stream, type Health, type Session } from "./api";
+import { api, authEvents, loginFromUrl, stream, type Health, type Session, type StudyRef, type TvLayout, type TvScript } from "./api";
+import { TvLibrary, normInterval, type LibraryTab } from "./TvLibrary";
 import { ChartPane, type PaneHandle } from "./chart/ChartPane";
 import { createCrosshairBus } from "./chart/crosshair";
 import { IND_DEFAULT, layoutCount, type Layout, type PaneConfig } from "./chart/types";
@@ -62,6 +63,7 @@ function Workspace() {
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [search, setSearch] = useState<string | null>(null);
+  const [library, setLibrary] = useState<LibraryTab | null>(null);
   const [ivInput, setIvInput] = useState<string | null>(null);
   const [prices, setPrices] = useState<Record<string, number | undefined>>({});
   const [session, setSession] = useState<Session | null>(null);
@@ -115,6 +117,39 @@ function Workspace() {
     patchActive({ symbol: stack[stack.length - 1] });
     setBackStack((b) => ({ ...b, [active.id]: stack.slice(0, -1) }));
   } : null;
+
+  // ---------------------------------------------------------------- the user's TradingView layouts / scripts
+  const setPaneStudies = useCallback((id: string, studies: StudyRef[]) => {
+    setPanes((ps) => ps.map((x) => (x.id === id ? { ...x, studies } : x)));
+  }, []);
+  const addScript = useCallback((s: TvScript) => {
+    const ref: StudyRef = { uid: uid(), id: s.id, version: s.version, name: s.name, inputs: {} };
+    setPanes((ps) => ps.map((x) => (x.id === active.id ? { ...x, studies: [...(x.studies ?? []), ref] } : x)));
+    al.toast({ text: t("Added {name} to {sym}", { name: s.name, sym: active.symbol }), kind: "info" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active.id, active.symbol]);
+  const applyLayout = useCallback((lay: TvLayout, names: Record<string, string>) => {
+    const charts = lay.charts.filter((c) => c.symbol).slice(0, 4);
+    const n = charts.length;
+    setLayoutRaw(n >= 4 ? "4" : n === 3 ? "3" : n === 2 ? "2h" : "1");
+    setPanes((ps) => {
+      const out = [...ps];
+      charts.forEach((c, i) => {
+        const base = out[i] ?? { ...out[0], id: uid() };
+        out[i] = {
+          ...base, symbol: c.symbol.toUpperCase(), interval: normInterval(c.interval),
+          ind: { ema20: false, ema50: false, vwap: false, bb: false, rsi: false, volume: true },
+          studies: c.studies.map((st) => ({ uid: uid(), id: st.id, version: st.version, inputs: st.inputs, hidden: !st.visible,
+            name: names[st.id] || st.title || (st.id.startsWith("STD;") ? st.id.slice(4) : t("Indicator")) })),
+        };
+      });
+      return out;
+    });
+    setActiveIdx(0);
+    const skipped = lay.charts.length - n;
+    al.toast({ text: t("Opened {name}", { name: lay.name }) + (skipped > 0 ? " · " + t("{n} more charts not shown (max 4)", { n: skipped }) : ""), kind: "info" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ---------------------------------------------------------------- options (active pane)
   const activePrice = prices[active.id];
@@ -180,7 +215,7 @@ function Workspace() {
         optOn={optOn} setOptOn={setOptOn} emOn={emOn} setEmOn={setEmOn} strikesOn={strikesOn} setStrikesOn={setStrikesOn}
         isOption={activeIsOption} alertsCount={al.alerts.filter((a) => a.active).length} alertsOpen={alertsOpen} setAlertsOpen={setAlertsOpen}
         syncCrosshair={syncCrosshair} setSyncCrosshair={setSyncCrosshair} onBack={back} onSettings={() => setSettingsOpen(true)}
-        sessionBad={!!sessionBad}
+        sessionBad={!!sessionBad} onLibrary={setLibrary}
         onEmaAlert={() => al.create({ symbol: active.symbol, kind: "ema_cross", interval: active.interval, fast: 20, slow: 50, direction: "any" })
           .then((a) => a && al.toast({ text: t("🔔 EMA20 × EMA50 alert on {sym} {iv} (on bar close)", { sym: active.symbol, iv: active.interval }), kind: "info" }))} />
 
@@ -212,7 +247,7 @@ function Workspace() {
             options={p.id === active.id ? paneOptions : null} alerts={al} bus={bus}
             onOpenSearch={(s) => { setActiveIdx(i); setSearch(s); }} onOpenAlerts={() => setAlertsOpen(true)}
             onPrice={onPrice} onBack={p.id === active.id ? back : null} onHistoryChange={() => bump((n) => n + 1)}
-            showSymbolInLegend={count > 1} />
+            showSymbolInLegend={count > 1} onStudies={(s) => setPaneStudies(p.id, s)} />
         ))}
       </div>
 
@@ -246,6 +281,8 @@ function Workspace() {
             toast: (text, kind = "info") => al.toast({ text, kind }) }} />
       )}
       <Toasts s={al} onSymbol={pickSymbol} />
+      {library && <TvLibrary initialTab={library} symbol={active.symbol} onApplyLayout={applyLayout} onAddScript={addScript}
+        onClose={() => setLibrary(null)} />}
       {search !== null && <SymbolSearch initial={search} onPick={pickSymbol} onClose={() => setSearch(null)} />}
     </div>
   );

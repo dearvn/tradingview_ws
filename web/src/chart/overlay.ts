@@ -1,5 +1,6 @@
 /** Builds the SVG overlay markup (drawings, previews, options levels, EM bands, countdown). */
-import type { Bar, EM } from "../api";
+import type { Bar, EM, StudyGraphics } from "../api";
+import { renderStudyGraphics } from "./graphics";
 import type { OptionsState } from "../options";
 import { countdown } from "../chartkit";
 import { Coords, renderDrawings, renderMeasure, type Drawing, type Pt, type Tool } from "../drawings";
@@ -13,12 +14,14 @@ export type OverlayInput = {
   options: null | { opt: OptionsState; strikes: boolean; em: boolean; moves: EM[]; anchor: number | null };
   alertedDrawings: Set<string>;
   rangeAlerts: { lo: number; hi: number; note: string }[];
+  studyGraphics: StudyGraphics[];
 };
 
 export function renderOverlay(o: OverlayInput): string {
   const { c, width, top, plotH } = o;
   let html = "";
   let nTop = 0, nBot = 0;
+  html += renderStudyGraphics(o.studyGraphics, c, width); // behind the user's own drawings
   const edge = (y: number, text: string, col: string) => {
     if (y < top) html += `<text x="${width - 8}" y="${top + 2 + 13 * nTop++}" text-anchor="end" fill="${col}" font-size="10">↑ ${text}</text>`;
     else if (y > plotH) html += `<text x="${width - 8}" y="${plotH - 4 - 13 * nBot++}" text-anchor="end" fill="${col}" font-size="10">↓ ${text}</text>`;

@@ -3,7 +3,9 @@ import {
   ColorType, CrosshairMode, HistogramSeries, LineSeries, LineStyle, createChart,
   type IChartApi, type IPriceLine, type ISeriesApi, type LogicalRange, type SeriesType, type UTCTimestamp,
 } from "lightweight-charts";
-import { api, barsKey, quoteKey, stream, type Bar, type EM, type Quote, type StreamState } from "../api";
+import { api, barsKey, quoteKey, stream, studyKey, type Bar, type EM, type Quote, type StreamState, type StudyGraphics, type StudyRef, type StudyTable } from "../api";
+import { StudyTables } from "./StudyTables";
+import { StudyLayer, unsupportedKinds } from "./studies";
 import { bollinger, ema, rsi, vwap, type Point } from "../indicators";
 import { Coords, hitTest, uid, type Drawing, type Hit, type Pt, type Tool } from "../drawings";
 import type { OptionsState } from "../options";
@@ -43,7 +45,10 @@ type Props = {
   options: PaneOptions; alerts: AlertsState; bus: CrosshairBus;
   onOpenSearch: (initial: string) => void; onOpenAlerts: () => void; onPrice: (paneId: string, price: number | undefined) => void;
   onBack: (() => void) | null; onHistoryChange: () => void; showSymbolInLegend: boolean;
+  onStudies: (studies: StudyRef[]) => void;
 };
+type StudyInfo = { state: "loading" | "ok" | "error"; error?: string; title?: string; unsupported?: string[] };
+type StudyPatch = Partial<StudyInfo>;
 
 export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props, ref) {
   const { config, active, tool, setTool, alerts: al, bus } = props;
@@ -71,6 +76,10 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [streamState, setStreamState] = useState<{ state: StreamState; detail: string } | null>(null);
+  const [studyInfo, setStudyInfo] = useState<Record<string, StudyInfo>>({});
+  const layers = useRef<Record<string, StudyLayer>>({});
+  const graphics = useRef<Record<string, StudyGraphics>>({}); // read by the overlay render loop
+  const [tables, setTables] = useState<Record<string, StudyTable[]>>({});
 
   const symAlerts = useMemo(() => al.alerts.filter((a) => a.symbol === symbol && a.active), [al.alerts, symbol]);
   const priceAlerts = useMemo(() => symAlerts.filter((a) => a.kind === "price"), [symAlerts]);
@@ -255,6 +264,68 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
     refreshIndicators(true);
   }, [ind, refreshIndicators]);
 
+  // Pine often places labels a few bars to the right of the last bar: leave room for them (TradingView does too)
+  const fitFutureDrawings = useCallback(() => {
+    const chart = chartRef.current, b = bars.current;
+    if (!chart || b.length < 2) return;
+    const last = b[b.length - 1].time, step = b[b.length - 1].time - b[b.length - 2].time || 60;
+    let ahead = 0;
+    for (const g of Object.values(graphics.current)) {
+      for (const l of g.labels) ahead = Math.max(ahead, (l.t - last) / step);
+      for (const x of [...g.lines, ...g.boxes]) ahead = Math.max(ahead, (Math.max(x.t1, x.t2) - last) / step);
+    }
+    chart.timeScale().applyOptions({ rightOffset: Math.min(30, Math.max(8, Math.ceil(ahead) + 4)) });
+  }, []);
+
+  // ------------------------------------------------------------ the user's own Pine studies (computed by TradingView)
+  const studies = useMemo(() => config.studies ?? [], [config.studies]);
+  const studiesSig = JSON.stringify(studies.filter((s) => !s.hidden).map((s) => [s.uid, s.id, s.version, s.inputs]));
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const shown = studies.filter((s) => !s.hidden);
+    const patch = (uid: string, p: StudyPatch) => setStudyInfo((x) => ({ ...x, [uid]: { ...({ state: "loading" } as StudyInfo), ...x[uid], ...p } }));
+    setStudyInfo(Object.fromEntries(shown.map((s) => [s.uid, { state: "loading" } as StudyInfo])));
+    const offs = shown.map((s) => {
+      const key = studyKey(symbol, interval, s);
+      let layer: StudyLayer | null = null;
+      let overlay = true;
+      const drop = () => {
+        layer?.destroy(); layer = null; delete layers.current[s.uid]; delete graphics.current[s.uid];
+        setTables((x) => { if (!(s.uid in x)) return x; const n = { ...x }; delete n[s.uid]; return n; });
+      };
+      const unsub = stream.subscribe(key, { type: "study", key, symbol, interval, candles: 1000,
+        study: { id: s.id, version: s.version, inputs: s.inputs } }, (m) => {
+        if (m.type === "error") { drop(); patch(s.uid, { state: "error", error: m.message }); }
+        else if (m.type === "study_meta") {
+          drop();
+          if (!mainRef.current) return;
+          overlay = m.spec.overlay;
+          layer = new StudyLayer(chart, mainRef.current, m.spec, chart.panes().length);
+          layers.current[s.uid] = layer;
+          patch(s.uid, { title: m.spec.title, unsupported: unsupportedKinds(m.spec) });
+        } else if (m.type === "study_history") {
+          const first = bars.current[0]?.time; // keep the chart's time scale = the bars' (see hubs._on_study)
+          layer?.setRows(first === undefined ? m.rows : m.rows.filter((r) => r[0]! >= first));
+          patch(s.uid, { state: "ok", error: undefined });
+        }
+        else if (m.type === "study_update") layer?.update(m.rows);
+        else if (m.type === "study_graphics") {
+          if (overlay) graphics.current[s.uid] = m.graphics; // drawings of pane studies would need their own price scale
+          fitFutureDrawings();
+          setTables((x) => (!m.graphics.tables.length && !(s.uid in x) ? x : { ...x, [s.uid]: m.graphics.tables }));
+        }
+        else if (m.type === "status" && m.state === "auth_error") patch(s.uid, { state: "error", error: m.detail });
+      });
+      return () => { unsub(); drop(); };
+    });
+    return () => offs.forEach((off) => off());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol, interval, studiesSig]);
+  useEffect(() => {
+    if (mainRef.current) for (const l of Object.values(layers.current)) l.setMain(mainRef.current);
+  }, [seriesVer]);
+
   // ------------------------------------------------------------ data streams
   useEffect(() => {
     const chart = chartRef.current!;
@@ -367,6 +438,7 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
         options: L.options,
         alertedDrawings: new Set(L.symAlerts.map((a) => a.drawing_id).filter((x): x is string => !!x)),
         rangeAlerts: L.symAlerts.filter((a) => a.kind === "range").map((a) => ({ lo: Math.min(a.price, a.price2!), hi: Math.max(a.price, a.price2!), note: a.note })),
+        studyGraphics: Object.values(graphics.current),
       });
       if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
     };
@@ -601,9 +673,31 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
     <div className={`pane${active ? " active" : ""}`} onMouseDown={props.onActivate}>
       <div ref={box} className="chart" />
       <svg ref={svg} className="overlay" />
+      <StudyTables tables={Object.values(tables).flat()} top={(legendRef.current?.offsetHeight ?? 60) + 10} />
       <Legend ref={legendRef} symbol={symbol} interval={interval} quote={quote} bar={hover ?? last} bars={bars.current}
         lastPx={lastPx} decimals={decimals} ind={ind} ta={ta} onBack={props.onBack} showSymbol={props.showSymbolInLegend}
-        onSymbolClick={() => props.onOpenSearch("")} />
+        onSymbolClick={() => props.onOpenSearch("")}
+        extra={studies.length > 0 && (
+          <div className="row studies">
+            {studies.map((s) => {
+              const info = studyInfo[s.uid];
+              const name = info?.title || s.name;
+              return (
+                <span key={s.uid} className={`study-chip${s.hidden ? " off" : ""}`}
+                  title={info?.error ?? (info?.unsupported?.length ? t("Not drawn yet: {x}", { x: info.unsupported.join(", ") }) : name)}>
+                  {!s.hidden && info?.state === "loading" && <span className="spinner" />}
+                  {!s.hidden && info?.state === "error" && <span className="dn">⚠</span>}
+                  <span className="name">{name}</span>
+                  {!s.hidden && info?.unsupported && info.unsupported.length > 0 && <span className="muted">*</span>}
+                  <button aria-label={s.hidden ? t("Show") : t("Hide")} title={s.hidden ? t("Show") : t("Hide")}
+                    onClick={() => props.onStudies(studies.map((x) => (x.uid === s.uid ? { ...x, hidden: !x.hidden } : x)))}>{s.hidden ? "◌" : "◉"}</button>
+                  <button aria-label={t("Remove")} title={t("Remove")}
+                    onClick={() => props.onStudies(studies.filter((x) => x.uid !== s.uid))}>✕</button>
+                </span>
+              );
+            })}
+          </div>
+        )} />
       {loading && !error && <div className="loading"><span className="spinner" />{t("Loading {sym}…", { sym: symbol })}</div>}
       {error && <div className="pane-banner bad">⚠ {error}</div>}
       {banner && (

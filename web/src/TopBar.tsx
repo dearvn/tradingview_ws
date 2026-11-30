@@ -2,6 +2,7 @@ import { useState } from "react";
 import { CHART_TYPES, TIMEZONES, type ChartType } from "./chartkit";
 import { IND_LABEL, INTERVALS, ivLabel, type Ind, type Layout, type PaneConfig } from "./chart/types";
 import { LANGS, getLang, setLang, t } from "./i18n";
+import type { LibraryTab } from "./TvLibrary";
 
 type Menu = "ind" | "type" | "tz" | "layout" | "lang" | null;
 
@@ -30,14 +31,14 @@ export function LayoutIcon({ l, size = 18 }: { l: Layout; size?: number }) {
 
 export function TopBar({ pane, onSymbol, onInterval, onPatch, layout, setLayout, tzSel, setTzSel, exchangeTz,
   optOn, setOptOn, emOn, setEmOn, strikesOn, setStrikesOn, isOption, alertsCount, alertsOpen, setAlertsOpen,
-  syncCrosshair, setSyncCrosshair, onEmaAlert, onBack, onSettings, sessionBad }: {
+  syncCrosshair, setSyncCrosshair, onEmaAlert, onBack, onSettings, sessionBad, onLibrary }: {
   pane: PaneConfig; onSymbol: () => void; onInterval: (i: string) => void; onPatch: (p: Partial<PaneConfig>) => void;
   layout: Layout; setLayout: (l: Layout) => void; tzSel: string; setTzSel: (t: string) => void; exchangeTz?: string;
   optOn: boolean; setOptOn: (v: boolean) => void; emOn: boolean; setEmOn: (v: boolean) => void;
   strikesOn: boolean; setStrikesOn: (v: boolean) => void; isOption: boolean;
   alertsCount: number; alertsOpen: boolean; setAlertsOpen: (v: boolean) => void;
   syncCrosshair: boolean; setSyncCrosshair: (v: boolean) => void; onEmaAlert: () => void; onBack: (() => void) | null;
-  onSettings: () => void; sessionBad: boolean;
+  onSettings: () => void; sessionBad: boolean; onLibrary: (tab: LibraryTab) => void;
 }) {
   const [menu, setMenu] = useState<Menu>(null);
   const toggle = (m: Menu) => setMenu(menu === m ? null : m);
@@ -73,10 +74,13 @@ export function TopBar({ pane, onSymbol, onInterval, onPatch, layout, setLayout,
               <label key={k}><input type="checkbox" checked={pane.ind[k]} onChange={() => onPatch({ ind: { ...pane.ind, [k]: !pane.ind[k] } })} />{IND_LABEL[k]}</label>
             ))}
             <hr />
+            <button onClick={() => { onLibrary("scripts"); close(); }} title={t("Private, invite-only and built-in indicators from your account")}>{t("＋ My TradingView indicators…")}</button>
+            <hr />
             <button onClick={() => { onEmaAlert(); close(); }} title={t("Runs on the server, checked on bar close")}>{t("🔔 EMA20 × EMA50 alert")}</button>
           </div>
         )}
       </span>
+      <button className="chip" onClick={() => onLibrary("layouts")} title={t("Open a chart layout saved on TradingView")}>{t("My TradingView")}</button>
       {!isOption && <>
         <button className={optOn ? "chip on" : "chip"} onClick={() => setOptOn(!optOn)} title="Options (Alt+O)">Options</button>
         {optOn && <>

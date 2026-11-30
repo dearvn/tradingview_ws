@@ -7,12 +7,17 @@
 Browser protocol on /ws (JSON):
   -> {"op": "sub",   "type": "bars",  "symbol": "CME_MINI:ES1!", "interval": "5", "candles": 1000}
   -> {"op": "sub",   "type": "quote", "symbol": "CME_MINI:ES1!"}
+  -> {"op": "sub",   "type": "study", "key": "<client key>", "symbol", "interval", "candles",
+      "study": {"id": "USER;…" | "PUB;…" | "STD;…", "version": "7.0" | "last", "inputs": {"in_0": …}}}
   -> {"op": "unsub", "key": "<key>"}
   -> {"op": "more",  "key": "<bars key>", "count": 500}
   <- {"type": "history" | "bar", "key", "bars": [...]}
   <- {"type": "quote",   "key", "quote": {...}}
   <- {"type": "status",  "key", "state": connecting|connected|reconnecting|auth_error|stopped, "detail"}
   <- {"type": "error",   "key", "message"}
+  <- {"type": "study_meta", "key", "spec", "inputs"}       (render spec, see tradingview_ws.pine.build_spec)
+  <- {"type": "study_history" | "study_update", "key", "rows": [[time, p0|null, …], …]}
+  <- {"type": "study_graphics", "key", "graphics": {labels, boxes, lines, tables, skipped}}  (pine.graphics_snapshot)
   <- server events without key: alerts, alert_fired, drawings
 
 Security (see server/security.py): every /api and /ws call needs the per-launch token
@@ -42,6 +47,7 @@ from .ivhistory import IVHistory
 from . import pro as pro_mod
 
 from tradingview_ws import options as tv_options  # noqa: E402
+from tradingview_ws import pine  # noqa: E402
 from tradingview_ws.auth import TV_URL, USER_AGENT, TradingViewAuthError  # noqa: E402
 
 log = logging.getLogger("server")
@@ -110,18 +116,46 @@ async def ws_endpoint(ws: WebSocket):
         return
     await ws.accept()
     q: asyncio.Queue = asyncio.Queue()
-    mine = {}
+    mine = {}  # client key -> hub
+    alias = {}  # study hub key -> {client keys}: the browser names its study subscriptions
     clients.add(q)
+
+    def renamed(m):
+        keys = alias.get(m.get("key")) if isinstance(m, dict) else None
+        return [{**m, "key": k} for k in keys] if keys else [m]
 
     async def pump():
         while True:
-            await ws.send_json(await q.get())
+            for m in renamed(await q.get()):
+                await ws.send_json(m)
 
     sender = asyncio.create_task(pump())
     try:
         while True:
             msg = await ws.receive_json()
             op = msg.get("op")
+            if op == "sub" and msg.get("type") == "study":
+                ckey = str(msg.get("key") or "")
+                if not ckey or ckey in mine:
+                    continue
+                if len(ckey) > 300:  # never truncate: the browser could not match the replies
+                    await ws.send_json({"type": "error", "key": ckey, "message": "subscription key too long"})
+                    continue
+                try:
+                    study = _study_ref(msg.get("study"))
+                    symbol = str(msg["symbol"]).upper()
+                    interval = str(msg.get("interval", "5"))
+                    await asyncio.to_thread(get_user)
+                    hub = acquire("study", symbol, interval, int(msg.get("candles", 1000)), study)
+                except Exception as e:
+                    await ws.send_json({"type": "error", "key": ckey, "message": str(e)})
+                    continue
+                alias.setdefault(hub.key, set()).add(ckey)
+                mine[ckey] = hub
+                for m in hub.replay():
+                    q.put_nowait(m)
+                hub.subscribers.add(q)
+                continue
             if op == "sub":
                 kind = "bars" if msg.get("type") == "bars" else "quote"
                 symbol = str(msg["symbol"]).upper()
@@ -145,15 +179,22 @@ async def ws_endpoint(ws: WebSocket):
                 if hub:
                     await asyncio.to_thread(hub.more, int(msg.get("count", 500)))
             elif op == "unsub":
-                hub = mine.pop(msg.get("key"), None)
+                ckey = msg.get("key")
+                hub = mine.pop(ckey, None)
                 if hub:
+                    keys = alias.get(hub.key)
+                    if keys:
+                        keys.discard(ckey)
+                        if keys:
+                            continue  # another pane of this browser still uses the same study
+                        alias.pop(hub.key, None)
                     release(hub, q)
     except WebSocketDisconnect:
         pass
     finally:
         clients.discard(q)
         sender.cancel()
-        for hub in mine.values():
+        for hub in set(mine.values()):
             release(hub, q)
 
 
@@ -321,6 +362,55 @@ def technical_analysis(symbol: str):
         name, _, period = col.partition("|")
         out.setdefault(period or "1D", {})[name.split(".")[-1]] = val
     return out
+
+
+# ------------------------------------------------------------------ the user's own TradingView content
+_PINE_ID = re.compile(r"^(USER|PUB|STD|INDIC);[A-Za-z0-9_%.\-]{1,80}$")
+
+
+def _study_ref(raw):
+    """Validate a study reference from the browser: {id, version, inputs (scalars only)}."""
+    if not isinstance(raw, dict) or not _PINE_ID.match(str(raw.get("id", ""))):
+        raise ValueError("bad study id")
+    version = str(raw.get("version") or "last")
+    if not re.fullmatch(r"last|\d+(\.\d+)?", version):
+        raise ValueError("bad study version")
+    inputs = raw.get("inputs") or {}
+    if not isinstance(inputs, dict) or len(inputs) > 200:
+        raise ValueError("bad study inputs")
+    clean = {}
+    for k, v in inputs.items():
+        if not re.fullmatch(r"in_\d{1,3}", str(k)):
+            continue
+        if not (v is None or isinstance(v, (bool, int, float)) or (isinstance(v, str) and len(v) <= 500)):
+            raise ValueError(f"bad value for {k}")
+        clean[k] = v
+    return {"id": raw["id"], "version": version, "inputs": clean}
+
+
+def _tv_session():
+    sid, sign = session_cookies()
+    if not sid:
+        raise HTTPException(400, "Add your TradingView session in Settings first")
+    return sid, sign
+
+
+@app.get("/api/tv/scripts")
+def tv_scripts():
+    return pine.list_scripts(*_tv_session())
+
+
+@app.get("/api/tv/layouts")
+def tv_layouts():
+    return pine.list_layouts(*_tv_session())
+
+
+@app.get("/api/tv/layouts/{url_id}")
+def tv_layout(url_id: str):
+    try:
+        return pine.get_layout(url_id, *_tv_session())
+    except ValueError as e:
+        raise HTTPException(404, str(e))
 
 
 # ------------------------------------------------------------------ options

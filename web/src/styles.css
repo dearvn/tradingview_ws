@@ -249,3 +249,35 @@ kbd { font-size: 10px; color: var(--muted); border: 1px solid var(--border); bor
 button.link { background: none; border: 0; padding: 0; color: var(--accent, #2962ff); cursor: pointer; font: inherit; text-decoration: underline; }
 .pro-panel { left: 56px; bottom: 44px; width: min(720px, calc(100vw - 72px)); max-height: 60%; display: flex; flex-direction: column; padding: 8px; gap: 6px; }
 .pro-panel .pro-body { overflow: auto; min-height: 120px; }
+
+/* my TradingView: study chips in the legend + library dialog */
+.legend .studies { gap: 4px; }
+.study-chip { pointer-events: auto; display: inline-flex; align-items: center; gap: 4px; padding: 1px 2px 1px 6px; border: 1px solid var(--border); border-radius: 4px; background: #1e222dcc; font-size: 12px; max-width: 260px; }
+.study-chip .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.study-chip.off .name { color: var(--muted); text-decoration: line-through; }
+.study-chip button { padding: 0 4px; border-radius: 3px; color: var(--muted); }
+.study-chip button:hover { background: var(--border); color: #fff; }
+.study-chip .spinner { width: 9px; height: 9px; }
+.modal.tvlib { display: flex; flex-direction: column; gap: 8px; max-height: 76vh; }
+.tvlib-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.tvlib-head .tabs { display: flex; gap: 6px; }
+.tvlib-search { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg, #131722); color: inherit; }
+.tvlib-hint { margin: 0; }
+.tvlib-error { position: static; }
+.tvlib-list { overflow-y: auto; display: flex; flex-direction: column; gap: 2px; min-height: 80px; }
+.tvlib-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 7px 8px; border-radius: 4px; text-align: left; }
+.tvlib-item:hover:not(:disabled) { background: var(--border); }
+.tvlib-item .name { display: inline-flex; gap: 6px; align-items: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tvlib-item .muted { flex-shrink: 0; }
+
+/* Pine table.new panels */
+.study-tables { position: absolute; z-index: 4; display: flex; flex-direction: column; gap: 4px; pointer-events: none; max-width: 45%; }
+.study-tables.pos-top_left, .study-tables.pos-top_center, .study-tables.pos-top_right { top: 70px; }
+.study-tables.pos-middle_left, .study-tables.pos-middle_center, .study-tables.pos-middle_right { top: 50%; transform: translateY(-50%); }
+.study-tables.pos-bottom_left, .study-tables.pos-bottom_center, .study-tables.pos-bottom_right { bottom: 34px; }
+.study-tables[class*="_left"] { left: 8px; }
+.study-tables[class*="_right"] { right: 72px; align-items: flex-end; }
+.study-tables[class*="_center"] { left: 50%; transform: translateX(-50%); align-items: center; }
+.study-tables.pos-middle_center { transform: translate(-50%, -50%); }
+.study-table { border-collapse: collapse; font-size: 11px; line-height: 1.3; }
+.study-table td { padding: 2px 6px; white-space: nowrap; }

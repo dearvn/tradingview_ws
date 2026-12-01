@@ -18,13 +18,16 @@ export type OptionSide = {
 export type ChainRow = { expiration: number; root: string; strike: number; call?: OptionSide; put?: OptionSide };
 
 export type AlertOp = "cross" | "above" | "below" | "exit";
-export type AlertKind = "price" | "range" | "trend" | "ema_cross";
+export type AlertKind = "price" | "range" | "trend" | "ema_cross" | "study";
+/** Study alert condition: `col` = plot column in the spec (1-based). */
+export type StudyCond = { col: number; op: "signal" | "cross" | "cross_up" | "cross_down"; ref?: "close" | "value"; value?: number; title?: string };
 export type TrendLine = { t1: number; p1: number; t2: number; p2: number; extend: boolean };
 export type Alert = {
   id: string; symbol: string; kind: AlertKind; price: number; price2?: number; op: AlertOp; note: string;
   repeat: boolean; active: boolean; created: number; triggered_at: number | null; trigger_count: number;
   line?: TrendLine; interval?: string; fast?: number; slow?: number; direction?: "up" | "down" | "any";
   drawing_id?: string | null;
+  study?: { id: string; version: string; inputs: Record<string, unknown> }; cond?: StudyCond; name?: string;
 };
 export type AlertCreate = Partial<Omit<Alert, "id" | "created" | "triggered_at" | "trigger_count" | "active">> & { symbol: string };
 export type IVHistory = { points: { ts: number; price: number; iv: number; em: number; dte: number; label: string }[]; rank: number | null; percentile: number | null };
@@ -56,6 +59,18 @@ export type ProStatus = {
   error: string | null; account_url: string | null;
   module: { name: string | null; version: string | null; error: string | null; ui: string | null };
 };
+/** Repaint check of a Pine study (server/studywatch.py). */
+export type RepaintPlot = { col: number; title: string; kind: string; hidden: boolean; checked: number; changed: number;
+  examples: [number, number | null, number | null][] };
+export type RepaintCheck = {
+  id: string; symbol: string; interval: string; name: string; study: { id: string; version: string; inputs: Record<string, unknown> };
+  state: "running" | "done" | "error" | "stopped"; error: string | null; started: number; bars: number; target: number;
+  watcher: string; comparing: boolean; verdict: "pending" | "clean" | "intrabar" | "repaints";
+  signals_changed: number; values_changed: number; flicker: { col: number; title: string | null; count: number }[];
+  compared_at: number | null; plots: RepaintPlot[];
+};
+/** A member of an invite-only script. expiration null = never expires. */
+export type Member = { username: string; userpic: string | null; created: string | null; expiration: string | null };
 export type NotifyPatch = { telegram_bot_token?: string; telegram_chat_id?: string; discord_webhook_url?: string };
 
 // ---------------------------------------------------------------- the user's own TradingView content
@@ -105,7 +120,8 @@ export type ServerEvent =
   | { type: "alerts"; symbol: string; alerts: Alert[] }
   | { type: "alert_fired"; alert: Alert; price: number; text: string }
   | { type: "drawings"; symbol: string; drawings: unknown[]; client: string }
-  | { type: "pro"; status: ProStatus };
+  | { type: "pro"; status: ProStatus }
+  | { type: "repaint"; check: RepaintCheck };
 
 /** Fired when the server answers 401 (no/expired per-launch token cookie). */
 export const authEvents = new EventTarget();
@@ -165,6 +181,15 @@ export const api = {
   proLogout: () => send<ProStatus>("POST", "/api/pro/logout"),
   tvScripts: () => getJson<TvScript[]>("/api/tv/scripts"),
   tvLayouts: () => getJson<TvLayoutItem[]>("/api/tv/layouts"),
+  members: (pineId: string) => getJson<Member[]>(`/api/tv/members?pine_id=${encodeURIComponent(pineId)}`),
+  setMember: (pineId: string, username: string, expiration: string | null) =>
+    send<Member>("PUT", `/api/tv/members?pine_id=${encodeURIComponent(pineId)}`, { username, expiration }),
+  removeMember: (pineId: string, username: string) =>
+    send<{ ok: boolean }>("DELETE", `/api/tv/members?pine_id=${encodeURIComponent(pineId)}&username=${encodeURIComponent(username)}`),
+  repaintChecks: () => getJson<RepaintCheck[]>("/api/repaint"),
+  startRepaint: (b: { symbol: string; interval: string; study: StudyRef | RepaintCheck["study"]; name: string; bars: number }) =>
+    send<RepaintCheck>("POST", "/api/repaint", { ...b, study: { id: b.study.id, version: b.study.version, inputs: b.study.inputs } }),
+  removeRepaint: (id: string) => send<{ ok: boolean }>("DELETE", `/api/repaint/${id}`),
   tvLayout: (url: string) => getJson<TvLayout>(`/api/tv/layouts/${encodeURIComponent(url)}`),
   chain: (symbol: string, expiration: number, price?: number, widthPct = 5) =>
     getJson<{ underlying: string; rows: ChainRow[] }>(

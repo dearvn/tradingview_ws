@@ -1,0 +1,238 @@
+import { useEffect, useMemo, useState } from "react";
+import { api, stream, type AlertCreate, type RepaintCheck, type StudyCond, type StudyPlot, type StudyRef, type StudySpec } from "./api";
+import { ivLabel } from "./chart/types";
+import { t } from "./i18n";
+
+const SIGNAL = new Set(["shape", "char", "arrow", "alert"]);
+const LINE = new Set(["line", "histogram", "area", "step", "circles", "cross", "columns"]);
+
+function useEscape(onClose: () => void) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+}
+
+const plotLabel = (p: StudyPlot) => p.title || p.id;
+const minutes = (iv: string) => (/^\d+$/.test(iv) ? +iv : iv.endsWith("H") ? +iv.slice(0, -1) * 60 : null);
+
+// ------------------------------------------------------------------ alert on an indicator
+type Op = "signal" | "px_up" | "px_down" | "px_any" | "v_up" | "v_down" | "v_any";
+const OPS: Record<Exclude<Op, "signal">, [StudyCond["op"], "close" | "value", string]> = {
+  px_up: ["cross_up", "close", "Price crosses above"],
+  px_down: ["cross_down", "close", "Price crosses below"],
+  px_any: ["cross", "close", "Price crosses"],
+  v_up: ["cross_up", "value", "Crosses above value"],
+  v_down: ["cross_down", "value", "Crosses below value"],
+  v_any: ["cross", "value", "Crosses value"],
+};
+
+export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onClose }: {
+  symbol: string; interval: string; study: StudyRef; spec: StudySpec;
+  onCreate: (a: AlertCreate) => Promise<unknown>; onClose: () => void;
+}) {
+  useEscape(onClose);
+  const signals = spec.plots.filter((p) => SIGNAL.has(p.kind));
+  const lines = spec.plots.filter((p) => LINE.has(p.kind) && !p.hidden);
+  const first = signals[0] ?? lines[0];
+  const [col, setCol] = useState<number | null>(first?.col ?? null);
+  const plot = spec.plots.find((p) => p.col === col);
+  const isSignal = !!plot && SIGNAL.has(plot.kind);
+  const [op, setOp] = useState<Op>("px_up");
+  const [value, setValue] = useState("0");
+  const [repeat, setRepeat] = useState(true);
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const name = spec.title || study.name;
+
+  const submit = async () => {
+    if (!plot) return;
+    let cond: StudyCond = { col: plot.col, op: "signal", title: plotLabel(plot) };
+    if (!isSignal) {
+      const [o, ref] = OPS[op === "signal" ? "px_up" : op];
+      cond = { ...cond, op: o, ref };
+      if (ref === "value") {
+        const v = parseFloat(value);
+        if (isNaN(v)) return;
+        cond.value = v;
+      }
+    }
+    setBusy(true);
+    const a = await onCreate({ symbol, kind: "study", interval, study: { id: study.id, version: study.version, inputs: study.inputs },
+      name, cond, repeat, note });
+    setBusy(false);
+    if (a) onClose();
+  };
+
+  return (
+    <div className="modal-backdrop" onMouseDown={onClose}>
+      <div className="modal study-tool" onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-label={t("Alert on indicator")}>
+        <div className="tvlib-head">
+          <b>{t("Alert on {name}", { name })}</b>
+          <button className="chip" onClick={onClose} aria-label={t("Close")}>✕</button>
+        </div>
+        <p className="muted small">{symbol} · {ivLabel(interval)}</p>
+        {!first ? <p>{t("This indicator has no plots or signals to alert on.")}</p> : <>
+          <label className="field">
+            <span>{t("When")}</span>
+            <select value={col ?? ""} onChange={(e) => setCol(+e.target.value)}>
+              {signals.length > 0 && <optgroup label={t("Signals")}>
+                {signals.map((p) => <option key={p.col} value={p.col}>{plotLabel(p)}{p.kind === "alert" ? " (alertcondition)" : ""}</option>)}
+              </optgroup>}
+              {lines.length > 0 && <optgroup label={t("Plots")}>
+                {lines.map((p) => <option key={p.col} value={p.col}>{plotLabel(p)}</option>)}
+              </optgroup>}
+            </select>
+          </label>
+          {isSignal
+            ? <p className="muted small">{t("Fires when this signal is on at the close of a bar.")}</p>
+            : <div className="field-row">
+                <select value={op} onChange={(e) => setOp(e.target.value as Op)}>
+                  {(Object.keys(OPS) as (keyof typeof OPS)[]).map((k) => <option key={k} value={k}>{t(OPS[k][2])}</option>)}
+                </select>
+                {OPS[op === "signal" ? "px_up" : op][1] === "value" &&
+                  <input className="num" type="number" step="any" value={value} onChange={(e) => setValue(e.target.value)} />}
+              </div>}
+          <label className="field">
+            <span>{t("Note")}</span>
+            <input value={note} onChange={(e) => setNote(e.target.value)} placeholder={t("Optional, sent with the alert")} />
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={repeat} onChange={() => setRepeat(!repeat)} />
+            {t("Every time (at most once per bar)")}
+          </label>
+          <p className="muted small">
+            {t("Checked on the server at every closed {iv} bar, also when this window is closed. A signal that appears and disappears inside a bar does not fire.",
+              { iv: ivLabel(interval) })}
+          </p>
+          <div className="actions">
+            <button className="chip" onClick={onClose}>{t("Cancel")}</button>
+            <button className="chip on" disabled={busy || !plot} onClick={submit}>{busy && <span className="spinner" />}{t("Create alert")}</button>
+          </div>
+        </>}
+      </div>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ repaint check
+const stable = (o: Record<string, unknown>) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
+const sameStudy = (c: RepaintCheck, symbol: string, interval: string, s: StudyRef) =>
+  c.symbol === symbol.toUpperCase() && c.interval === interval && c.study.id === s.id &&
+  String(c.study.version) === String(s.version) && stable(c.study.inputs) === stable(s.inputs);
+
+const VERDICT: Record<RepaintCheck["verdict"], [string, string]> = {
+  pending: ["", "Waiting for the first comparison…"],
+  clean: ["ok", "No repainting seen"],
+  intrabar: ["warn", "Signals flicker inside the bar"],
+  repaints: ["bad", "Repaints"],
+};
+
+export function RepaintDialog({ symbol, interval, study, name, onClose }: {
+  symbol: string; interval: string; study: StudyRef; name: string; onClose: () => void;
+}) {
+  useEscape(onClose);
+  const [check, setCheck] = useState<RepaintCheck | null | undefined>(undefined);
+  const [bars, setBars] = useState(20);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    api.repaintChecks()
+      .then((all) => setCheck(all.find((c) => sameStudy(c, symbol, interval, study)) ?? null))
+      .catch((e) => { setError(String(e.message ?? e)); setCheck(null); });
+    return stream.onEvent((e) => {
+      if (e.type === "repaint" && sameStudy(e.check, symbol, interval, study))
+        setCheck((cur) => (!cur || cur.id === e.check.id || e.check.started > cur.started ? e.check : cur));
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const start = async () => {
+    setError("");
+    try { setCheck(await api.startRepaint({ symbol, interval, study, name, bars })); }
+    catch (e) { setError(String((e as Error).message ?? e)); }
+  };
+  const stop = async () => { if (check) { await api.removeRepaint(check.id).catch(() => {}); setCheck(null); } };
+
+  const mins = minutes(interval);
+  const changed = useMemo(() => (check?.plots ?? []).filter((p) => p.changed > 0 && !p.hidden), [check]);
+  const fmt = (v: number | null) => (v == null ? "na" : Math.abs(v) >= 1000 ? v.toFixed(2) : String(+v.toPrecision(6)));
+
+  return (
+    <div className="modal-backdrop" onMouseDown={onClose}>
+      <div className="modal study-tool" onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-label={t("Repaint check")}>
+        <div className="tvlib-head">
+          <b>{t("Repaint check · {name}", { name })}</b>
+          <button className="chip" onClick={onClose} aria-label={t("Close")}>✕</button>
+        </div>
+        <p className="muted small">{symbol} · {ivLabel(interval)}</p>
+        {error && <div className="pane-banner bad tvlib-error">⚠ {error}</div>}
+        {check === undefined && <div className="muted"><span className="spinner" /> {t("Loading…")}</div>}
+
+        {check === null && <>
+          <p className="small">
+            {t("The server records what the indicator shows at the close of every bar, then asks TradingView to compute the same bars again from history and compares. A script that repaints shows different values or signals in history than it did live.")}
+          </p>
+          <div className="field-row">
+            <span>{t("Watch")}</span>
+            <select value={bars} onChange={(e) => setBars(+e.target.value)}>
+              {[10, 20, 50, 100].map((n) => <option key={n} value={n}>{t("{n} bars", { n })}</option>)}
+            </select>
+            {mins != null && <span className="muted small">≈ {fmtDuration(bars * mins)}</span>}
+          </div>
+          <p className="muted small">{t("Keeps running when this window is closed. Comparisons with history every 5 bars.")}</p>
+          <div className="actions"><button className="chip on" onClick={start}>{t("Start check")}</button></div>
+        </>}
+
+        {check && <>
+          <div className="repaint-status">
+            {check.verdict !== "pending" && <span className={`badge ${VERDICT[check.verdict][0]}`}>{t(VERDICT[check.verdict][1])}</span>}
+            {check.verdict === "pending" && <span className="muted">{t(VERDICT.pending[1])}</span>}
+            <span className="muted small">
+              {t("{n} / {total} bars", { n: check.bars, total: check.target })}
+              {check.state === "running" && <> · {check.comparing ? <><span className="spinner" />{t("comparing with history")}</> : check.watcher}</>}
+              {check.state !== "running" && <> · {t(check.state === "done" ? "finished" : check.state)}</>}
+            </span>
+          </div>
+          {check.state === "running" && <progress max={check.target} value={check.bars} />}
+          {check.error && <div className="pane-banner bad tvlib-error">⚠ {check.error}</div>}
+          {check.verdict === "clean" && <p className="small">
+            {t("Over {n} closed bars, history matched what was shown live.", { n: check.bars })}
+            {check.state === "running" && " " + t("Longer runs give a stronger answer.")}
+          </p>}
+          {changed.length > 0 && <>
+            <p className="small">{t("Values that changed after the bar closed:")}</p>
+            <table className="repaint-table">
+              <thead><tr><th>{t("Plot")}</th><th>{t("Changed")}</th><th>{t("Example (live → history)")}</th></tr></thead>
+              <tbody>{changed.map((p) => (
+                <tr key={p.col}>
+                  <td>{p.title}</td>
+                  <td className="dn">{p.changed} / {p.checked}</td>
+                  <td className="muted small">{p.examples.slice(0, 2).map(([tm, a, b]) =>
+                    `${new Date(tm * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${fmt(a)} → ${fmt(b)}`).join(" · ")}</td>
+                </tr>))}
+              </tbody>
+            </table>
+          </>}
+          {check.flicker.length > 0 && <p className="small">
+            {t("Signals that showed during a bar and were gone at its close:")}{" "}
+            {check.flicker.map((f) => `${f.title ?? f.col} ×${f.count}`).join(", ")}.{" "}
+            <span className="muted">{t("TradingView alerts set to \"once per bar\" would fire on these. Alerts in this app use closed bars only.")}</span>
+          </p>}
+          <div className="actions">
+            {check.state === "running"
+              ? <button className="chip" onClick={stop}>{t("Stop")}</button>
+              : <button className="chip" onClick={() => setCheck(null)}>{t("Run again")}</button>}
+          </div>
+        </>}
+      </div>
+    </div>
+  );
+}
+
+function fmtDuration(min: number) {
+  if (min < 60) return `${min} min`;
+  if (min < 60 * 48) return `${Math.round(min / 6) / 10} h`;
+  return `${Math.round(min / 144) / 10} d`;
+}

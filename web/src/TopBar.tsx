@@ -81,6 +81,7 @@ export function TopBar({ pane, onSymbol, onInterval, onPatch, layout, setLayout,
         )}
       </span>
       <button className="chip" onClick={() => onLibrary("layouts")} title={t("Open a chart layout saved on TradingView")}>{t("My TradingView")}</button>
+      <button className="chip" onClick={() => onLibrary("members")} title={t("Everyone who can use your invite-only scripts")}>👥 {t("Members")}</button>
       {!isOption && <>
         <button className={optOn ? "chip on" : "chip"} onClick={() => setOptOn(!optOn)} title="Options (Alt+O)">Options</button>
         {optOn && <>

@@ -3,8 +3,9 @@ import {
   ColorType, CrosshairMode, HistogramSeries, LineSeries, LineStyle, createChart,
   type IChartApi, type IPriceLine, type ISeriesApi, type LogicalRange, type SeriesType, type UTCTimestamp,
 } from "lightweight-charts";
-import { api, barsKey, quoteKey, stream, studyKey, type Bar, type EM, type Quote, type StreamState, type StudyGraphics, type StudyRef, type StudyTable } from "../api";
+import { api, barsKey, quoteKey, stream, studyKey, type Bar, type EM, type Quote, type StreamState, type StudyGraphics, type StudyRef, type StudySpec, type StudyTable } from "../api";
 import { StudyTables } from "./StudyTables";
+import { RepaintDialog, StudyAlertDialog } from "../StudyTools";
 import { StudyLayer, unsupportedKinds } from "./studies";
 import { bollinger, ema, rsi, vwap, type Point } from "../indicators";
 import { Coords, hitTest, uid, type Drawing, type Hit, type Pt, type Tool } from "../drawings";
@@ -47,7 +48,7 @@ type Props = {
   onBack: (() => void) | null; onHistoryChange: () => void; showSymbolInLegend: boolean;
   onStudies: (studies: StudyRef[]) => void;
 };
-type StudyInfo = { state: "loading" | "ok" | "error"; error?: string; title?: string; unsupported?: string[] };
+type StudyInfo = { state: "loading" | "ok" | "error"; error?: string; title?: string; unsupported?: string[]; spec?: StudySpec };
 type StudyPatch = Partial<StudyInfo>;
 
 export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props, ref) {
@@ -80,6 +81,7 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
   const layers = useRef<Record<string, StudyLayer>>({});
   const graphics = useRef<Record<string, StudyGraphics>>({}); // read by the overlay render loop
   const [tables, setTables] = useState<Record<string, StudyTable[]>>({});
+  const [studyTool, setStudyTool] = useState<{ kind: "alert" | "repaint"; uid: string } | null>(null);
 
   const symAlerts = useMemo(() => al.alerts.filter((a) => a.symbol === symbol && a.active), [al.alerts, symbol]);
   const priceAlerts = useMemo(() => symAlerts.filter((a) => a.kind === "price"), [symAlerts]);
@@ -274,7 +276,11 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
       for (const l of g.labels) ahead = Math.max(ahead, (l.t - last) / step);
       for (const x of [...g.lines, ...g.boxes]) ahead = Math.max(ahead, (Math.max(x.t1, x.t2) - last) / step);
     }
-    chart.timeScale().applyOptions({ rightOffset: Math.min(30, Math.max(8, Math.ceil(ahead) + 4)) });
+    const offset = Math.min(30, Math.max(8, Math.ceil(ahead) + 4)), ts = chart.timeScale();
+    // applying rightOffset scrolls back to the last bar: only do it when it changes and the user
+    // isn't looking at history (graphics updates arrive on every tick)
+    if (offset === ts.options().rightOffset || ts.scrollPosition() < 0) return;
+    ts.applyOptions({ rightOffset: offset });
   }, []);
 
   // ------------------------------------------------------------ the user's own Pine studies (computed by TradingView)
@@ -303,7 +309,7 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
           overlay = m.spec.overlay;
           layer = new StudyLayer(chart, mainRef.current, m.spec, chart.panes().length);
           layers.current[s.uid] = layer;
-          patch(s.uid, { title: m.spec.title, unsupported: unsupportedKinds(m.spec) });
+          patch(s.uid, { title: m.spec.title, unsupported: unsupportedKinds(m.spec), spec: m.spec });
         } else if (m.type === "study_history") {
           const first = bars.current[0]?.time; // keep the chart's time scale = the bars' (see hubs._on_study)
           layer?.setRows(first === undefined ? m.rows : m.rows.filter((r) => r[0]! >= first));
@@ -689,6 +695,12 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
                   {!s.hidden && info?.state === "error" && <span className="dn">⚠</span>}
                   <span className="name">{name}</span>
                   {!s.hidden && info?.unsupported && info.unsupported.length > 0 && <span className="muted">*</span>}
+                  {info?.spec && <>
+                    <button aria-label={t("Alert on this indicator")} title={t("Alert on this indicator")}
+                      onClick={() => setStudyTool({ kind: "alert", uid: s.uid })}>🔔</button>
+                    <button aria-label={t("Repaint check")} title={t("Repaint check")}
+                      onClick={() => setStudyTool({ kind: "repaint", uid: s.uid })}>⟲</button>
+                  </>}
                   <button aria-label={s.hidden ? t("Show") : t("Hide")} title={s.hidden ? t("Show") : t("Hide")}
                     onClick={() => props.onStudies(studies.map((x) => (x.uid === s.uid ? { ...x, hidden: !x.hidden } : x)))}>{s.hidden ? "◌" : "◉"}</button>
                   <button aria-label={t("Remove")} title={t("Remove")}
@@ -698,6 +710,14 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
             })}
           </div>
         )} />
+      {studyTool && (() => {
+        const s = studies.find((x) => x.uid === studyTool.uid), spec = studyInfo[studyTool.uid]?.spec;
+        if (!s || !spec) return null;
+        const close = () => setStudyTool(null);
+        return studyTool.kind === "alert"
+          ? <StudyAlertDialog symbol={symbol} interval={interval} study={s} spec={spec} onCreate={al.create} onClose={close} />
+          : <RepaintDialog symbol={symbol} interval={interval} study={s} name={spec.title || s.name} onClose={close} />;
+      })()}
       {loading && !error && <div className="loading"><span className="spinner" />{t("Loading {sym}…", { sym: symbol })}</div>}
       {error && <div className="pane-banner bad">⚠ {error}</div>}
       {banner && (

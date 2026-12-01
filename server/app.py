@@ -18,7 +18,7 @@ Browser protocol on /ws (JSON):
   <- {"type": "study_meta", "key", "spec", "inputs"}       (render spec, see tradingview_ws.pine.build_spec)
   <- {"type": "study_history" | "study_update", "key", "rows": [[time, p0|null, …], …]}
   <- {"type": "study_graphics", "key", "graphics": {labels, boxes, lines, tables, skipped}}  (pine.graphics_snapshot)
-  <- server events without key: alerts, alert_fired, drawings
+  <- server events without key: alerts, alert_fired, drawings, repaint, pro
 
 Security (see server/security.py): every /api and /ws call needs the per-launch token
 (cookie from POST /api/login, or Bearer), Host must be loopback/ALLOWED_HOSTS, foreign Origins are refused.
@@ -44,6 +44,8 @@ from .core import (DATA, LOOP, ROOT, SECRETS, JsonStore, broadcast, clear_sessio
 from .alerts import AlertEngine, notify_channels, send_external
 from .hubs import acquire, hub_key, hubs, release
 from .ivhistory import IVHistory
+from . import members as tv_members
+from .studywatch import RepaintChecks
 from . import pro as pro_mod
 
 from tradingview_ws import options as tv_options  # noqa: E402
@@ -56,6 +58,7 @@ app = FastAPI(title="tradingview_ws chart server")
 alert_engine = AlertEngine(os.path.join(DATA, "alerts.json"), lambda: get_user(), broadcast)
 drawing_store = JsonStore(os.path.join(DATA, "drawings.json"), {})
 iv_history = IVHistory()
+repaint_checks = RepaintChecks(broadcast)
 pro = pro_mod.Pro(SECRETS, on_change=lambda st: broadcast({"type": "pro", "status": st}))
 STARTED = time.time()
 
@@ -405,6 +408,69 @@ def tv_layouts():
     return pine.list_layouts(*_tv_session())
 
 
+class MemberIn(BaseModel):
+    username: str
+    expiration: Optional[str] = None  # YYYY-MM-DD, None = never expires
+
+
+def _members_call(fn, *a):
+    try:
+        return fn(*a, *_tv_session())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except tv_members.MemberError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.get("/api/tv/members")
+def tv_members_list(pine_id: str):
+    return _members_call(tv_members.list_members, pine_id)
+
+
+@app.put("/api/tv/members")
+def tv_members_set(pine_id: str, body: MemberIn):
+    return _members_call(tv_members.set_member, pine_id, body.username.strip(), body.expiration)
+
+
+@app.delete("/api/tv/members")
+def tv_members_remove(pine_id: str, username: str):
+    _members_call(tv_members.remove_member, pine_id, username.strip())
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------ repaint check (server/studywatch.py)
+class RepaintIn(BaseModel):
+    symbol: str
+    interval: str
+    study: dict[str, Any]
+    name: str = ""
+    bars: int = 20
+
+
+@app.get("/api/repaint")
+def repaint_list():
+    return repaint_checks.list()
+
+
+@app.post("/api/repaint")
+def repaint_start(body: RepaintIn):
+    _tv_session()
+    try:
+        study = _study_ref(body.study)
+        if not re.fullmatch(r"\d{1,4}[SHDWM]?|[DWM]|1[DWM]", body.interval):
+            raise ValueError("bad interval")
+        return repaint_checks.start(body.symbol.upper(), body.interval, study, body.name[:120],
+                                    max(3, min(int(body.bars), 200)))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/repaint/{check_id}")
+def repaint_remove(check_id: str):
+    repaint_checks.remove(check_id)
+    return {"ok": True}
+
+
 @app.get("/api/tv/layouts/{url_id}")
 def tv_layout(url_id: str):
     try:
@@ -488,6 +554,9 @@ class AlertIn(BaseModel):
     slow: Optional[int] = None
     direction: Optional[str] = None
     drawing_id: Optional[str] = None
+    study: Optional[dict[str, Any]] = None
+    cond: Optional[dict[str, Any]] = None
+    name: Optional[str] = None
     note: str = ""
     repeat: bool = False
 
@@ -512,6 +581,11 @@ def list_alerts(symbol: str = ""):
 def create_alert(a: AlertIn):
     try:
         f = a.model_dump()
+        if f["kind"] == "study":
+            _tv_session()
+            f["study"] = _study_ref(f.get("study"))
+            if not re.fullmatch(r"\d{1,4}[SHDWM]?|[DWM]|1[DWM]", str(f.get("interval") or "")):
+                raise ValueError("bad interval")
         return alert_engine.create(f.pop("symbol"), f.pop("kind"), **f)
     except (ValueError, KeyError, TypeError) as e:
         raise HTTPException(400, f"invalid alert: {e}")

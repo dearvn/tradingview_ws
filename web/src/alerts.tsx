@@ -132,6 +132,9 @@ export function AlertsPanel({ s, symbol, decimals, onSymbol, onClose, onSettings
                 <option value="any">{t("EMA cross (either way)")}</option><option value="up">{t("EMA cross up")}</option><option value="down">{t("EMA cross down")}</option>
               </select>
               <span className="muted small">{a.fast}×{a.slow} · {a.interval}{/^\d+$/.test(a.interval ?? "") ? "m" : ""}</span>
+            </> : a.kind === "study" ? <>
+              <span className="kind" title={a.name}>{a.name || t("Indicator")}</span>
+              <span className="muted small">{studyCondLabel(a)} · {a.interval}{/^\d+$/.test(a.interval ?? "") ? "m" : ""}</span>
             </> : a.kind === "range" ? <>
               <span className="kind">{t("Exits range")}</span>
               <span className="muted small">{Math.min(a.price, a.price2!).toFixed(decimals)} – {Math.max(a.price, a.price2!).toFixed(decimals)}</span>
@@ -163,6 +166,15 @@ export function AlertsPanel({ s, symbol, decimals, onSymbol, onClose, onSettings
       </div>
     </div>
   );
+}
+
+function studyCondLabel(a: Alert) {
+  const c = a.cond;
+  if (!c) return "";
+  const title = c.title || `#${c.col}`;
+  if (c.op === "signal") return t("{x} signal", { x: title });
+  const way = c.op === "cross_up" ? t("crosses above") : c.op === "cross_down" ? t("crosses below") : t("crosses");
+  return c.ref === "value" ? `${title} ${way} ${c.value}` : `${t("price")} ${way} ${title}`;
 }
 
 export function Toasts({ s, onSymbol }: { s: AlertsState; onSymbol: (sym: string) => void }) {

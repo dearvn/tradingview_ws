@@ -5,9 +5,12 @@ Kinds
   range      price leaves [price, price2] (e.g. an expected-move band)
   trend      price crosses a trend line (t1,p1)-(t2,p2), optionally extended
   ema_cross  EMA(fast) crosses EMA(slow) on closed bars of `interval` (up / down / any)
+  study      a signal of the user's own Pine indicator on closed bars of `interval`
+             (plotshape / plotchar / plotarrow / alertcondition, or price / a level crossing a plot)
 
 Stored in data/alerts.json. Quote streams are opened per symbol for price/range/trend,
-bar streams per (symbol, interval) for ema_cross. Triggers go to browsers (websocket),
+bar streams per (symbol, interval) for ema_cross, a headless study (server/studywatch.py) per (symbol, interval, script+inputs) for study.
+Study alerts only look at closed bars, so a signal that appears and vanishes inside a bar never fires. Triggers go to browsers (websocket),
 Telegram (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID) and Discord (DISCORD_WEBHOOK_URL).
 """
 
@@ -20,11 +23,13 @@ import requests
 
 from tradingview_ws import TradingViewWs
 
+from . import studywatch
 from .core import SECRETS, JsonStore, session_cookies, session_listeners
 
 log = logging.getLogger("alerts")
 
-KINDS = ("price", "range", "trend", "ema_cross")
+KINDS = ("price", "range", "trend", "ema_cross", "study")
+STUDY_OPS = ("signal", "cross", "cross_up", "cross_down")
 OPS = ("cross", "above", "below")
 REPEAT_COOLDOWN = 60  # seconds between repeated triggers of the same alert
 
@@ -89,6 +94,24 @@ def ema_cross_dir(closes, fast, slow):
     return None
 
 
+def _study_cond(c):
+    if not isinstance(c, dict):
+        raise ValueError("cond required")
+    op = c.get("op", "signal")
+    if op not in STUDY_OPS:
+        raise ValueError(f"cond.op must be one of {STUDY_OPS}")
+    col = int(c["col"])
+    if not 1 <= col <= 500:
+        raise ValueError("bad cond.col")
+    ref = c.get("ref", "close")
+    if ref not in ("close", "value"):
+        raise ValueError("cond.ref must be close or value")
+    out = {"col": col, "op": op, "ref": ref, "title": str(c.get("title") or "")[:120]}
+    if op != "signal" and ref == "value":
+        out["value"] = float(c.get("value") or 0)
+    return out
+
+
 # ------------------------------------------------------------------ notifications
 def notify_channels():
     return {
@@ -123,6 +146,15 @@ def describe(a):
         return f"leaves range {lo:g} – {hi:g}"
     if k == "trend":
         return "crosses trend line"
+    if k == "study":
+        c = a["cond"]
+        title = c.get("title") or f"plot {c['col']}"
+        if c["op"] == "signal":
+            what = f"{title} signal"
+        else:
+            way = {"cross": "crosses", "cross_up": "crosses above", "cross_down": "crosses below"}[c["op"]]
+            what = f"price {way} {title}" if c.get("ref", "close") == "close" else f"{title} {way} {c.get('value', 0):g}"
+        return f"{a.get('name') or a['study']['id']}: {what} ({a['interval']})"
     return f"EMA{a['fast']} crosses {'above' if a['direction'] == 'up' else 'below' if a['direction'] == 'down' else ''} EMA{a['slow']} ({a['interval']})".replace("  ", " ")
 
 
@@ -137,6 +169,7 @@ class AlertEngine:
         self.quote_watchers = {}  # symbol -> TradingViewWs
         self.bar_watchers = {}    # (symbol, interval) -> TradingViewWs
         self._closed_count = {}
+        self.study_watchers = {}  # watcher key -> (StudyWatcher, listener)
         for a in self.store.data:  # migrate v1 alerts
             a.setdefault("kind", "price")
 
@@ -166,6 +199,9 @@ class AlertEngine:
             line = f.get("line") or {}
             a.update(op="cross", line={k: float(line[k]) for k in ("t1", "p1", "t2", "p2")} | {"extend": bool(line.get("extend"))})
             a["price"] = a["line"]["p2"]
+        elif kind == "study":
+            a.update(op="signal", interval=str(f.get("interval") or "5"), study=f["study"],
+                     name=str(f.get("name") or "")[:120], cond=_study_cond(f.get("cond")), price=0.0)
         else:
             a.update(op="cross", interval=str(f.get("interval") or "5"), fast=int(f.get("fast") or 20),
                      slow=int(f.get("slow") or 50), direction=f.get("direction") or "any", price=0.0)
@@ -217,7 +253,8 @@ class AlertEngine:
 
     def watchers_info(self):
         return {"quotes": {s: w.status for s, w in self.quote_watchers.items()},
-                "bars": {f"{s}|{i}": w.status for (s, i), w in self.bar_watchers.items()}}
+                "bars": {f"{s}|{i}": w.status for (s, i), w in self.bar_watchers.items()},
+                "studies": {k: w.status for k, (w, _) in self.study_watchers.items()}}
 
     def _spawn(self, symbol, target, args, kwargs, name):
         sid, sign = session_cookies()
@@ -228,7 +265,7 @@ class AlertEngine:
     def _sync_watchers(self):
         with self.lock:
             active = [a for a in self.alerts if a["active"]]
-            want_q = {a["symbol"] for a in active if a["kind"] != "ema_cross"}
+            want_q = {a["symbol"] for a in active if a["kind"] not in ("ema_cross", "study")}
             want_b = {(a["symbol"], a["interval"]) for a in active if a["kind"] == "ema_cross"}
             for sym in list(self.quote_watchers):
                 if sym not in want_q:
@@ -251,6 +288,21 @@ class AlertEngine:
                     log.info("watching bars %s %s", sym, iv)
                 except Exception as e:
                     log.error("cannot watch %s %s: %s", sym, iv, e)
+            want_s = {}
+            for a in active:
+                if a["kind"] == "study":
+                    want_s[studywatch.watcher_key(a["symbol"], a["interval"], a["study"])] = a
+            for key in list(self.study_watchers):
+                if key not in want_s:
+                    w, fn = self.study_watchers.pop(key)
+                    studywatch.release(w, fn)
+            for key in set(want_s) - set(self.study_watchers):
+                a = want_s[key]
+                fn = (lambda ev, k=key: self._on_study(k, ev))
+                try:
+                    self.study_watchers[key] = (studywatch.acquire(a["symbol"], a["interval"], a["study"], fn), fn)
+                except Exception as e:
+                    log.error("cannot watch study %s: %s", key, e)
 
     def _fire_many(self, sym, fired, price, desc=""):
         for a in fired:
@@ -259,8 +311,8 @@ class AlertEngine:
             self._sync_watchers()
             self._push_list(sym)
 
-    def _mark(self, a, now):
-        if a["repeat"] and a["triggered_at"] and now - a["triggered_at"] < REPEAT_COOLDOWN:
+    def _mark(self, a, now, cooldown=True):
+        if cooldown and a["repeat"] and a["triggered_at"] and now - a["triggered_at"] < REPEAT_COOLDOWN:
             return False
         a["triggered_at"] = now
         a["trigger_count"] = a.get("trigger_count", 0) + 1
@@ -278,7 +330,7 @@ class AlertEngine:
         fired = []
         with self.lock:
             for a in self.alerts:
-                if a["symbol"] == sym and a["active"] and a["kind"] != "ema_cross" \
+                if a["symbol"] == sym and a["active"] and a["kind"] not in ("ema_cross", "study") \
                         and price_hit(a, prev, price, now, prev_t) and self._mark(a, now):
                     fired.append(dict(a))
             if fired:
@@ -305,6 +357,27 @@ class AlertEngine:
             if fired:
                 self.store.save()
         self._fire_many(sym, fired, closes[-1] if closes else 0)
+
+    def _on_study(self, key, ev):
+        if "error" in ev or "row" not in ev:
+            return
+        now = time.time()
+        fired = []
+        sym = None
+        with self.lock:
+            for a in self.alerts:
+                if a["kind"] != "study" or not a["active"] or \
+                        studywatch.watcher_key(a["symbol"], a["interval"], a["study"]) != key:
+                    continue
+                sym = a["symbol"]
+                # one bar = one trigger at most, so no time-based cooldown
+                if studywatch.study_hit(a["cond"], ev["row"], ev["prev"], ev["close"], ev["prev_close"]) \
+                        and self._mark(a, now, cooldown=False):
+                    fired.append(dict(a))
+            if fired:
+                self.store.save()
+        if sym:
+            self._fire_many(sym, fired, ev["close"])
 
     def _fire(self, a, price, desc=""):
         text = f"🔔 {a['symbol']} {describe(a)} — price {price:g}"

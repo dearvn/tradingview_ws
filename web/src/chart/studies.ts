@@ -51,7 +51,10 @@ export class StudyLayer {
     const pane = spec.overlay ? 0 : paneIndex;
     for (const p of spec.plots) {
       if (p.hidden || !SERIES_KINDS.has(p.kind)) continue;
-      const common = { priceLineVisible: false, lastValueVisible: !spec.overlay, crosshairMarkerVisible: false, title: "" };
+      // Overlay scripts often also plot non-price values (RSI, ratios) on the price scale; letting those
+      // autoscale squashes the candles into a flat line, so on the main pane only the candles set the range.
+      const common = { priceLineVisible: false, lastValueVisible: !spec.overlay, crosshairMarkerVisible: false, title: "",
+        ...(spec.overlay ? { autoscaleInfoProvider: () => null } : {}) };
       let s: ISeriesApi<SeriesType>;
       if (p.kind === "histogram" || p.kind === "columns") {
         s = chart.addSeries(HistogramSeries, { ...common, color: p.color, base: p.base ?? 0 }, pane);

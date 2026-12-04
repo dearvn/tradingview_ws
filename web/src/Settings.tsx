@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type NotifyPatch, type ProStatus, type Session, type Settings } from "./api";
+import { api, type NotifyPatch, type ProStatus, type Session, type Settings, type SignalSettings } from "./api";
 import { t } from "./i18n";
 
 const PLAN: Record<string, string> = {
@@ -39,6 +39,7 @@ export function SettingsDialog({ onClose, onSession, toast }: { onClose: () => v
           <ProSection toast={toast} />
           <SessionSection s={s} update={update} toast={toast} />
           <NotifySection s={s} update={update} toast={toast} />
+          <SignalSection toast={toast} />
           <div className={s.storage === "file" ? "settings-foot warn-text" : "settings-foot muted"}>
             <span><LockIcon /> {s.storage === "file"
               ? t("No OS keyring found: secrets are in secrets.json (readable by your user only) in the data folder.")
@@ -195,6 +196,94 @@ function NotifySection({ s, update, toast }: { s: Settings; update: (n: Settings
             {n.telegram.configured ? "Telegram ✓" : ""}{n.telegram.configured && n.discord.configured ? " · " : ""}{n.discord.configured ? "Discord ✓" : ""}
           </span>
         </div>
+      </form>
+    </section>
+  );
+}
+
+const SIGNAL_DISCLAIMER =
+  "Signal out sends a trade signal (buy / sell / close) to a webhook YOU run - an EA, a NinjaScript strategy or a bridge service. " +
+  "This app never places orders. Whatever receives the signal decides whether and how to trade, and you alone are responsible for it. " +
+  "Signals can be late, duplicated or missing (network, TradingView, this computer being off). Test on a demo account first. Not financial advice.";
+
+function SignalSection({ toast }: { toast: Toast }) {
+  const [st, setSt] = useState<SignalSettings | null>(null);
+  const [url, setUrl] = useState("");
+  const [dir, setDir] = useState("");
+  const [accept, setAccept] = useState(false);
+  const [secret, setSecret] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  useEffect(() => { api.signalSettings().then(setSt).catch((e) => setErr(String(e.message ?? e))); }, []);
+  if (!st) return err ? <section className="settings-sec"><div className="err">{err}</div></section> : null;
+
+  const save = async (p: Parameters<typeof api.saveSignalSettings>[0], ok?: string) => {
+    setBusy(true); setErr("");
+    try {
+      const r = await api.saveSignalSettings(p);
+      setSt(r); setUrl(""); setDir("");
+      if (r.secret) setSecret(r.secret);
+      if (ok) toast(ok, "info");
+    } catch (x) { setErr(String((x as Error).message ?? x)); } finally { setBusy(false); }
+  };
+  const test = () => api.signalTest().then(() => toast(t("Test signal queued - see Alerts → Recent signals"), "info"))
+    .catch((e) => toast(String(e.message ?? e), "error"));
+  const needsAccept = !st.accepted_at;
+
+  return (
+    <section className="settings-sec">
+      <h3>{t("Signal out")} <span className="badge">beta</span></h3>
+      <p className="small muted">{t("Alerts with a trade action (Buy, Sell, Close…) are sent as JSON to your webhook and/or written as files for the MT5 receiver EA, only when the symbol's data is realtime. See README → Signal out.")}</p>
+      <form className="settings-form" onSubmit={(e) => {
+        e.preventDefault();
+        const p: Parameters<typeof api.saveSignalSettings>[0] = {};
+        if (url.trim()) p.webhook_url = url.trim();
+        if (dir.trim()) p.file_dir = dir.trim();
+        if (p.webhook_url || p.file_dir) save(p, t("Saved"));
+      }}>
+        <label>
+          <span>{t("Webhook URL")} {st.webhook && <span className="badge ok">{st.webhook}</span>}</span>
+          <span className="pw">
+            <input value={url} onChange={(e) => setUrl(e.target.value)} autoComplete="off" spellCheck={false}
+              placeholder={st.webhook ? t("Saved — type to replace") : "https://… / http://127.0.0.1:port/…"} />
+            {st.webhook && <button type="button" className="icon" onClick={() => save({ webhook_url: "" })} aria-label={t("Remove")} title={t("Remove")}>✕</button>}
+          </span>
+        </label>
+        <label>
+          <span>{t("MT5 Common\\Files folder (file bridge)")} {st.file_dir && <span className="badge ok">{t("saved")}</span>}</span>
+          <span className="pw">
+            <input value={dir} onChange={(e) => setDir(e.target.value)} autoComplete="off" spellCheck={false} list="mt5-dirs"
+              placeholder={st.file_dir ?? (st.suggested_file_dirs[0] || "C:\\Users\\you\\AppData\\Roaming\\MetaQuotes\\Terminal\\Common\\Files")} />
+            <datalist id="mt5-dirs">{st.suggested_file_dirs.map((d) => <option key={d} value={d} />)}</datalist>
+            {st.file_dir && <button type="button" className="icon" onClick={() => save({ file_dir: "" })} aria-label={t("Remove")} title={t("Remove")}>✕</button>}
+          </span>
+          {!st.file_dir && st.suggested_file_dirs.length > 0 && (
+            <span className="small muted">{t("Found MetaTrader 5:")} <button type="button" className="chip" onClick={() => save({ file_dir: st.suggested_file_dirs[0] }, t("MT5 folder saved"))}>{t("Use it")}</button></span>
+          )}
+        </label>
+        {secret
+          ? <div><div className="small">{t("Signing secret - copy it now, it is shown only once:")}</div><div className="secret-box">{secret}</div></div>
+          : st.has_secret && <div className="small muted">{t("Signing secret: {hint}", { hint: st.secret_hint ?? "" })}</div>}
+        {needsAccept && (
+          <label className="check small">
+            <input type="checkbox" checked={accept} onChange={() => setAccept(!accept)} />
+            {t(SIGNAL_DISCLAIMER)}
+          </label>
+        )}
+        {err && <div className="err">{err}</div>}
+        <div className="settings-actions">
+          {(url.trim() || dir.trim()) && <button className="primary" disabled={busy}>{t("Save")}</button>}
+          <button type="button" className={st.enabled ? "chip on" : "chip"} disabled={busy || (!st.enabled && needsAccept && !accept)}
+            onClick={() => save(st.enabled ? { enabled: false } : { enabled: true, accept_disclaimer: accept },
+              st.enabled ? t("Signal out turned off") : t("Signal out turned on"))}>
+            {st.enabled ? t("On — turn off") : t("Turn on")}
+          </button>
+          <button type="button" className="chip" disabled={busy || (!st.webhook && !st.file_dir)} onClick={test}>{t("Send test signal")}</button>
+          <button type="button" className="chip" disabled={busy || !st.has_secret} onClick={() => save({ regenerate_secret: true }, t("New secret created"))}>
+            {t("New secret")}
+          </button>
+        </div>
+        {!needsAccept && <p className="small muted disclaimer">{t(SIGNAL_DISCLAIMER)}</p>}
       </form>
     </section>
   );

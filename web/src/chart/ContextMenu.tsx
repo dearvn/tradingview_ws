@@ -25,7 +25,8 @@ export function ContextMenu({ menu, decimals, width, height, drawing, canUndo, o
       </>}
       {drawing && <>
         <button onClick={run(() => onDrawingAlert(drawing))}>
-          🔔 {t(drawing.kind === "trend" ? "Alert when price crosses the trend line" : drawing.kind === "rect" ? "Alert when price leaves the range" : "Alert when price crosses this line")}
+          🔔 {t(drawing.kind === "trend" ? "Alert when price crosses the trend line" : drawing.kind === "rect" ? "Alert when price leaves the range"
+            : drawing.kind === "position" ? "Signal when price reaches the entry" : "Alert when price crosses this line")}
         </button>
         <button onClick={run(() => onDeleteDrawing(drawing.id))}>{t("Delete drawing")} <kbd>Del</kbd></button>
       </>}

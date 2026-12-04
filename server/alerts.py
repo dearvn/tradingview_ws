@@ -6,12 +6,17 @@ Kinds
   trend      price crosses a trend line (t1,p1)-(t2,p2), optionally extended
   ema_cross  EMA(fast) crosses EMA(slow) on closed bars of `interval` (up / down / any)
   study      a signal of the user's own Pine indicator on closed bars of `interval`
+  strategy   a strategy-lab rule set (server/lab.py: family + params) on closed bars of `interval`; it keeps its own
+             position like the EA and fires only on changes (buy / sell / close_*), with the strategy's stop / target.
+             ``action`` is "auto" (send those signals) or "none" (notify only)
              (plotshape / plotchar / plotarrow / alertcondition, or price / a level crossing a plot)
 
 Stored in data/alerts.json. Quote streams are opened per symbol for price/range/trend,
 bar streams per (symbol, interval) for ema_cross, a headless study (server/studywatch.py) per (symbol, interval, script+inputs) for study.
 Study alerts only look at closed bars, so a signal that appears and vanishes inside a bar never fires. Triggers go to browsers (websocket),
 Telegram (TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID) and Discord (DISCORD_WEBHOOK_URL).
+An alert with an ``action`` (buy / sell / close_*) also becomes a trade signal (server/signals.py);
+its symbol then gets a quote stream too, so the signal bus knows whether the data is realtime.
 """
 
 import logging
@@ -23,12 +28,15 @@ import requests
 
 from tradingview_ws import TradingViewWs
 
+from . import lab
+from . import signals as sig_mod
 from . import studywatch
 from .core import SECRETS, JsonStore, session_cookies, session_listeners
 
 log = logging.getLogger("alerts")
 
-KINDS = ("price", "range", "trend", "ema_cross", "study")
+KINDS = ("price", "range", "trend", "ema_cross", "study", "strategy")
+BAR_KINDS = ("ema_cross", "study", "strategy")   # not driven by quotes
 STUDY_OPS = ("signal", "cross", "cross_up", "cross_down")
 OPS = ("cross", "above", "below")
 REPEAT_COOLDOWN = 60  # seconds between repeated triggers of the same alert
@@ -112,6 +120,13 @@ def _study_cond(c):
     return out
 
 
+def _risk(d, kind):
+    r = sig_mod.clean_risk(d)
+    if r and kind != "study" and "plot" in (r["sl_mode"], r["tp_mode"]):
+        raise ValueError("stop / target from a plot needs an indicator alert")
+    return r
+
+
 # ------------------------------------------------------------------ notifications
 def notify_channels():
     return {
@@ -146,6 +161,8 @@ def describe(a):
         return f"leaves range {lo:g} – {hi:g}"
     if k == "trend":
         return "crosses trend line"
+    if k == "strategy":
+        return f"{a['name']} ({a['interval']})"
     if k == "study":
         c = a["cond"]
         title = c.get("title") or f"plot {c['col']}"
@@ -160,10 +177,11 @@ def describe(a):
 
 # ------------------------------------------------------------------ engine
 class AlertEngine:
-    def __init__(self, path, get_user, broadcast):
+    def __init__(self, path, get_user, broadcast, signals=None):
         self.store = JsonStore(path, [])
         self.get_user = get_user
         self.broadcast = broadcast  # callable(dict), thread-safe
+        self.signals = signals      # signals.SignalBus or None
         self.lock = threading.RLock()
         self.last_price = {}
         self.quote_watchers = {}  # symbol -> TradingViewWs
@@ -172,6 +190,9 @@ class AlertEngine:
         self.study_watchers = {}  # watcher key -> (StudyWatcher, listener)
         for a in self.store.data:  # migrate v1 alerts
             a.setdefault("kind", "price")
+            a.setdefault("action", "none")
+            a.setdefault("expires_s", sig_mod.EXPIRES_DEFAULT)
+            a.setdefault("risk", None)
 
     @property
     def alerts(self):
@@ -188,7 +209,9 @@ class AlertEngine:
         a = {"id": uuid.uuid4().hex[:10], "symbol": symbol.upper(), "kind": kind,
              "note": f.get("note") or "", "repeat": bool(f.get("repeat")), "active": True,
              "created": time.time(), "triggered_at": None, "trigger_count": 0,
-             "drawing_id": f.get("drawing_id")}
+             "drawing_id": f.get("drawing_id"),
+             "action": "none" if kind == "strategy" else sig_mod.valid_action(f.get("action")),
+             "expires_s": sig_mod.clamp_expires(f.get("expires_s")), "risk": _risk(f.get("risk"), kind)}
         if kind == "price":
             if f.get("op", "cross") not in OPS:
                 raise ValueError(f"op must be one of {OPS}")
@@ -199,6 +222,14 @@ class AlertEngine:
             line = f.get("line") or {}
             a.update(op="cross", line={k: float(line[k]) for k in ("t1", "p1", "t2", "p2")} | {"extend": bool(line.get("extend"))})
             a["price"] = a["line"]["p2"]
+        elif kind == "strategy":
+            iv = str(f.get("interval") or "1D")
+            if not lab.interval_seconds(iv):
+                raise ValueError("bad interval")
+            params = lab.clean_params(f.get("family"), f.get("params"))
+            a.update(op="signal", interval=iv, family=f["family"], params=params, price=0.0,
+                     name=lab.label(f["family"], params)[:120],
+                     action="auto" if f.get("action") not in (None, "none") else "none", risk=None)
         elif kind == "study":
             a.update(op="signal", interval=str(f.get("interval") or "5"), study=f["study"],
                      name=str(f.get("name") or "")[:120], cond=_study_cond(f.get("cond")), price=0.0)
@@ -217,6 +248,13 @@ class AlertEngine:
             a = next((x for x in self.alerts if x["id"] == alert_id), None)
             if not a:
                 raise KeyError(alert_id)
+            if fields.get("action") is not None:
+                a["action"] = (("none" if fields["action"] == "none" else "auto") if a["kind"] == "strategy"
+                               else sig_mod.valid_action(fields["action"]))
+            if fields.get("expires_s") is not None:
+                a["expires_s"] = sig_mod.clamp_expires(fields["expires_s"])
+            if fields.get("risk") is not None:   # {} clears it
+                a["risk"] = _risk(fields["risk"], a["kind"])
             for k in ("price", "price2", "op", "note", "repeat", "active", "line", "direction", "fast", "slow", "interval"):
                 if k in fields and fields[k] is not None:
                     v = fields[k]
@@ -265,8 +303,9 @@ class AlertEngine:
     def _sync_watchers(self):
         with self.lock:
             active = [a for a in self.alerts if a["active"]]
-            want_q = {a["symbol"] for a in active if a["kind"] not in ("ema_cross", "study")}
-            want_b = {(a["symbol"], a["interval"]) for a in active if a["kind"] == "ema_cross"}
+            want_q = {a["symbol"] for a in active
+                      if a["kind"] not in BAR_KINDS or a.get("action", "none") != "none"}
+            want_b = {(a["symbol"], a["interval"]) for a in active if a["kind"] in ("ema_cross", "strategy")}
             for sym in list(self.quote_watchers):
                 if sym not in want_q:
                     self.quote_watchers.pop(sym).stop()
@@ -276,14 +315,15 @@ class AlertEngine:
             for sym in want_q - set(self.quote_watchers):
                 try:
                     self.quote_watchers[sym] = self._spawn(sym, "realtime_quote", (self._on_quote,),
-                                                           {"fields": ["lp", "lp_time", "description"]}, f"alert:{sym}")
+                                                           {"fields": ["lp", "lp_time", "description", "update_mode"]},
+                                                           f"alert:{sym}")
                     log.info("watching quotes %s", sym)
                 except Exception as e:
                     log.error("cannot watch %s: %s", sym, e)
             for sym, iv in want_b - set(self.bar_watchers):
                 try:
                     self.bar_watchers[(sym, iv)] = self._spawn(
-                        sym, "realtime_bar_chart", (iv, 300, lambda d, s=sym, i=iv: self._on_bars(s, i, d)), {},
+                        sym, "realtime_bar_chart", (iv, lab.LIVE_BARS, lambda d, s=sym, i=iv: self._on_bars(s, i, d)), {},
                         f"alert:{sym}:{iv}")
                     log.info("watching bars %s %s", sym, iv)
                 except Exception as e:
@@ -304,9 +344,9 @@ class AlertEngine:
                 except Exception as e:
                     log.error("cannot watch study %s: %s", key, e)
 
-    def _fire_many(self, sym, fired, price, desc=""):
+    def _fire_many(self, sym, fired, price, desc="", ctx=None):
         for a in fired:
-            self._fire(a, price, desc)
+            self._fire(a, price, desc, ctx)
         if fired:
             self._sync_watchers()
             self._push_list(sym)
@@ -322,6 +362,8 @@ class AlertEngine:
 
     def _on_quote(self, q):
         sym, price = q.get("symbol"), q.get("lp")
+        if self.signals and sym and "update_mode" in q:
+            self.signals.set_mode(sym, q.get("update_mode"))
         if price is None or "lp" not in q.get("changed", []):
             return
         now = time.time()
@@ -330,7 +372,7 @@ class AlertEngine:
         fired = []
         with self.lock:
             for a in self.alerts:
-                if a["symbol"] == sym and a["active"] and a["kind"] not in ("ema_cross", "study") \
+                if a["symbol"] == sym and a["active"] and a["kind"] not in BAR_KINDS \
                         and price_hit(a, prev, price, now, prev_t) and self._mark(a, now):
                     fired.append(dict(a))
             if fired:
@@ -339,24 +381,90 @@ class AlertEngine:
 
     def _on_bars(self, sym, interval, datas):
         closed = datas[:-1]
+        if not closed:
+            return
         key = (sym, interval)
-        n_prev = self._closed_count.get(key)
-        self._closed_count[key] = len(closed)
-        if n_prev is None or len(closed) <= n_prev:
-            return  # only evaluate when a new bar has closed
+        last = closed[-1]["datetime"]
+        with self.lock:
+            # only evaluate when a NEWER bar has closed. The bar count is no guide: the series keeps a rolling
+            # window and its length goes back and forth (999 / 1000), which made the same bar fire twice.
+            prev = self._closed_count.get(key)
+            self._closed_count[key] = max(prev or last, last)
+            if prev is None:
+                # first data for this series: a new strategy alert takes the last bar that closed BEFORE it
+                # existed as its starting point, so the very next close is acted on (a daily strategy would
+                # otherwise skip a whole session). Alerts that already have a last_bar keep it: a bar that
+                # closed while the app was off is never traded late.
+                primed = False
+                for a in self.alerts:
+                    if a["kind"] == "strategy" and a["active"] and a["symbol"] == sym and a["interval"] == interval \
+                            and a.get("last_bar") is None:
+                        a["last_bar"] = int(last)
+                        primed = True
+                if primed:
+                    self.store.save()
+                return
+            if last <= prev:
+                return
         closes = [b["close"] for b in closed]
         now = time.time()
-        fired = []
+        fired, strat = [], []
         with self.lock:
             for a in self.alerts:
-                if a["symbol"] != sym or not a["active"] or a["kind"] != "ema_cross" or a["interval"] != interval:
+                if a["symbol"] != sym or not a["active"] or a["interval"] != interval:
+                    continue
+                if a["kind"] == "strategy":
+                    strat.append(dict(a))
+                    continue
+                if a["kind"] != "ema_cross":
                     continue
                 d = ema_cross_dir(closes, a["fast"], a["slow"])
                 if d and (a["direction"] in ("any", d)) and self._mark(a, now):
                     fired.append(dict(a))
             if fired:
                 self.store.save()
-        self._fire_many(sym, fired, closes[-1] if closes else 0)
+        bar_time = int(closed[-1]["datetime"]) if closed and "datetime" in closed[-1] else None
+        self._fire_many(sym, fired, closes[-1] if closes else 0, ctx={"bar_time": bar_time})
+        for a in strat:
+            self._on_strategy(a, closed, bar_time, now)
+
+    def _on_strategy(self, a, closed, bar_time, now):
+        """A strategy alert on a newly closed bar: fire once per position change, with the strategy's levels.
+
+        ``last_bar`` is stored with the alert: a bar is acted on once, also across restarts, and the first bar an
+        alert sees (just created, or the app just started after a long pause) only sets it - a bar that closed
+        before the alert was watching is never traded late."""
+        with self.lock:
+            live = next((x for x in self.alerts if x["id"] == a["id"]), None)
+            if not live or not live["active"] or bar_time is None:
+                return
+            seen = live.get("last_bar")
+            if seen is not None and bar_time <= seen:
+                return
+            live["last_bar"] = bar_time
+            self.store.save()
+            if seen is None:
+                return
+        try:
+            acts = lab.live_actions(closed, a["interval"], a["family"], a["params"])
+        except Exception:
+            log.exception("strategy alert %s", a["id"])
+            return
+        if not acts:
+            return
+        with self.lock:
+            live = next((x for x in self.alerts if x["id"] == a["id"]), None)
+            if not live or not live["active"]:
+                return
+            live["triggered_at"] = now
+            live["trigger_count"] = live.get("trigger_count", 0) + len(acts)
+            live["position"] = {"buy": "long", "sell": "short"}.get(acts[-1]["action"], "flat")
+            self.store.save()
+        for s in acts:
+            one = {**a, "action": s["action"] if a.get("action") == "auto" else "none", "risk": None}
+            self._fire(one, s["price"], ctx={"bar_time": bar_time, "levels": (s["sl"], s["tp"])},
+                       what=s["action"].replace("_", " "))
+        self._push_list(a["symbol"])
 
     def _on_study(self, key, ev):
         if "error" in ev or "row" not in ev:
@@ -377,12 +485,21 @@ class AlertEngine:
             if fired:
                 self.store.save()
         if sym:
-            self._fire_many(sym, fired, ev["close"])
+            self._fire_many(sym, fired, ev["close"],
+                            ctx={"bar_time": int(ev["time"]), "plots": sig_mod.plots_of(ev["row"])})
 
-    def _fire(self, a, price, desc=""):
-        text = f"🔔 {a['symbol']} {describe(a)} — price {price:g}"
+    def _fire(self, a, price, desc="", ctx=None, what=None):
+        text = f"🔔 {a['symbol']} {describe(a)}{' → ' + what.upper() if what else ''} — price {price:g}"
         if a["note"]:
             text += f"\n{a['note']}"
+        action = a.get("action", "none")
+        if self.signals and action != "none":
+            try:
+                status, reason = self.signals.emit(a, price, ctx, describe(a))
+                label = action.replace("_", " ").upper()
+                text += f"\n→ {label} signal sent" if status == "queued" else f"\n⛔ {label} signal not sent: {reason}"
+            except Exception:
+                log.exception("signal emit failed")
         log.info("ALERT %s", text.replace("\n", " | "))
         self.broadcast({"type": "alert_fired", "alert": a, "price": price, "text": text})
         threading.Thread(target=send_external, args=(text,), daemon=True).start()

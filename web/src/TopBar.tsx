@@ -31,14 +31,14 @@ export function LayoutIcon({ l, size = 18 }: { l: Layout; size?: number }) {
 
 export function TopBar({ pane, onSymbol, onInterval, onPatch, layout, setLayout, tzSel, setTzSel, exchangeTz,
   optOn, setOptOn, emOn, setEmOn, strikesOn, setStrikesOn, isOption, alertsCount, alertsOpen, setAlertsOpen,
-  syncCrosshair, setSyncCrosshair, onEmaAlert, onBack, onSettings, sessionBad, onLibrary }: {
+  syncCrosshair, setSyncCrosshair, onEmaAlert, onBack, onSettings, sessionBad, onLibrary, onLab }: {
   pane: PaneConfig; onSymbol: () => void; onInterval: (i: string) => void; onPatch: (p: Partial<PaneConfig>) => void;
   layout: Layout; setLayout: (l: Layout) => void; tzSel: string; setTzSel: (t: string) => void; exchangeTz?: string;
   optOn: boolean; setOptOn: (v: boolean) => void; emOn: boolean; setEmOn: (v: boolean) => void;
   strikesOn: boolean; setStrikesOn: (v: boolean) => void; isOption: boolean;
   alertsCount: number; alertsOpen: boolean; setAlertsOpen: (v: boolean) => void;
   syncCrosshair: boolean; setSyncCrosshair: (v: boolean) => void; onEmaAlert: () => void; onBack: (() => void) | null;
-  onSettings: () => void; sessionBad: boolean; onLibrary: (tab: LibraryTab) => void;
+  onSettings: () => void; sessionBad: boolean; onLibrary: (tab: LibraryTab) => void; onLab: () => void;
 }) {
   const [menu, setMenu] = useState<Menu>(null);
   const toggle = (m: Menu) => setMenu(menu === m ? null : m);
@@ -82,6 +82,7 @@ export function TopBar({ pane, onSymbol, onInterval, onPatch, layout, setLayout,
       </span>
       <button className="chip" onClick={() => onLibrary("layouts")} title={t("Open a chart layout saved on TradingView")}>{t("My TradingView")}</button>
       <button className="chip" onClick={() => onLibrary("members")} title={t("Everyone who can use your invite-only scripts")}>👥 {t("Members")}</button>
+      <button className="chip" onClick={onLab} title={t("Which strategies work on which market, tested out of sample and followed daily")}>🧪 {t("Lab")}</button>
       {!isOption && <>
         <button className={optOn ? "chip on" : "chip"} onClick={() => setOptOn(!optOn)} title="Options (Alt+O)">Options</button>
         {optOn && <>

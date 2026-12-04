@@ -109,7 +109,7 @@ def test_study_alert_fires_once_per_bar(tmp_path):
     sent = []
     eng = al.AlertEngine(str(tmp_path / "a.json"), lambda: None, sent.append)
     eng._sync_watchers = lambda: None
-    eng._fire = lambda a, price, desc="": sent.append(("fire", a["id"]))
+    eng._fire = lambda a, price, desc="", ctx=None: sent.append(("fire", a["id"]))
     study = {"id": "USER;abc", "version": "last", "inputs": {}}
     a = eng.create("X", "study", interval="5", study=study, cond={"col": 2, "op": "signal"}, repeat=True)
     key = sw.watcher_key("X", "5", study)

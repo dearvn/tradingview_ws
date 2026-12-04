@@ -5,7 +5,7 @@ export type Quote = {
   volume?: number; update_mode?: string; current_session?: string; description?: string;
   exchange?: string; type?: string; pricescale?: number; minmov?: number;
   currency_code?: string; short_name?: string; symbol?: string; received_at?: number;
-  prev_close_price?: number; has_settlement?: boolean; timezone?: string;
+  prev_close_price?: number; has_settlement?: boolean; timezone?: string; pointvalue?: number;
 };
 
 export type SearchItem = { id: string; description: string; type: string; exchange: string };
@@ -18,7 +18,7 @@ export type OptionSide = {
 export type ChainRow = { expiration: number; root: string; strike: number; call?: OptionSide; put?: OptionSide };
 
 export type AlertOp = "cross" | "above" | "below" | "exit";
-export type AlertKind = "price" | "range" | "trend" | "ema_cross" | "study";
+export type AlertKind = "price" | "range" | "trend" | "ema_cross" | "study" | "strategy";
 /** Study alert condition: `col` = plot column in the spec (1-based). */
 export type StudyCond = { col: number; op: "signal" | "cross" | "cross_up" | "cross_down"; ref?: "close" | "value"; value?: number; title?: string };
 export type TrendLine = { t1: number; p1: number; t2: number; p2: number; extend: boolean };
@@ -26,8 +26,96 @@ export type Alert = {
   id: string; symbol: string; kind: AlertKind; price: number; price2?: number; op: AlertOp; note: string;
   repeat: boolean; active: boolean; created: number; triggered_at: number | null; trigger_count: number;
   line?: TrendLine; interval?: string; fast?: number; slow?: number; direction?: "up" | "down" | "any";
-  drawing_id?: string | null;
+  drawing_id?: string | null; action?: SignalAction | "auto"; expires_s?: number; risk?: Risk | null;
   study?: { id: string; version: string; inputs: Record<string, unknown> }; cond?: StudyCond; name?: string;
+  /** kind "strategy" (server/lab.py): its rule set and the position it believes it holds */
+  family?: string; params?: Record<string, number | null>; position?: "long" | "short" | "flat";
+};
+export type SlMode = "none" | "points" | "pct" | "plot";
+export type TpMode = "none" | "points" | "pct" | "r" | "plot";
+/** Stop / target of a buy or sell signal (server/signals.py clean_risk). plot: value = study plot column. */
+export type Risk = { sl_mode: SlMode; sl?: number; sl_title?: string; tp_mode: TpMode; tp?: number; tp_title?: string };
+/** What a fired alert asks the user's own receiver (EA / NinjaScript / bridge) to do. "none" = notify only. */
+export type SignalAction = "none" | "buy" | "sell" | "close_long" | "close_short" | "close_all";
+export const SIGNAL_ACTIONS: SignalAction[] = ["none", "buy", "sell", "close_long", "close_short", "close_all"];
+/** Webhook body, schema v1 (server/signals.py). */
+export type Signal = {
+  v: number; id: string; test: boolean; symbol: string; root: string; interval: string | null; action: SignalAction;
+  price: number; bar_time: number | null; created_at: number; expires_at: number; data_mode: "realtime" | "delayed" | "unknown";
+  source: { alert_id: string | null; kind: string; name: string; desc: string }; plots: Record<string, number>; note: string;
+  sl?: number | null; tp?: number | null; price_time?: number;
+};
+export type ExecStatus = "filled" | "closed" | "dry_run" | "skipped" | "failed" | "expired" | "test" | "nosym" | "no_quote";
+/** What the receiver (MT5 EA) did with a signal, read back from tvws/outbox (server/signals.py). */
+export type Execution = {
+  id: string; status: ExecStatus; reason: string; symbol: string; account: string; dry_run: boolean;
+  bid: number | null; ask: number | null; fill_price: number | null; fill_ms: number | null; received_at: number | null;
+  volume: number | null; profit: number | null; point: number | null;
+  sl?: number | null; tp?: number | null; basis_src?: string;
+  metrics: { basis: number | null; spread: number | null; spread_pts: number | null; slippage: number | null;
+    slippage_pts: number | null; slippage_money: number | null; receive_s: number | null; fill_s: number | null;
+    risk_pts?: number | null; risk_money?: number | null };
+};
+/** A close of a position the EA opened (EA 1.30+, tvws/outbox/x_<deal>.json), attached to the opening signal. */
+export type ExitDeal = {
+  ref: string; deal: number; position: number | null; symbol: string; side: "long" | "short" | null; price: number;
+  time_ms: number; volume: number | null; profit: number | null; reason: "sl" | "tp" | "so" | "ea" | "manual" | "other";
+  comment: string; metrics: { pts: number | null; r: number | null; tv_price: number | null };
+};
+export type SignalItem = {
+  signal: Signal; status: "queued" | "sent" | "partial" | "blocked" | "expired" | "failed"; reason: string | null;
+  deliveries: { target: string; attempt: number; at: number; ok: boolean; http_code: number | null; error: string | null }[];
+  execution?: Execution | null;
+  exits?: ExitDeal[];
+};
+export type SignalSummary = {
+  signals: number; blocked: number; delivered: number; no_report: number; by_status: Partial<Record<ExecStatus, number>>;
+  filled: number; avg_slippage_pts: number | null; slippage_money: number; avg_spread_pts: number | null;
+  avg_fill_s: number | null; avg_receive_s: number | null; realized_profit: number;
+  basis: Record<string, { avg: number | null; min: number; max: number; n: number }>;
+  exits?: number; exit_wins?: number; avg_exit_r?: number | null;
+};
+/** Signals replayed on TradingView bars (server/sigstats.py). */
+export type StatsAgg = {
+  trades: number; closed: number; open: number; no_data: number; wins: number; losses: number; win_rate: number | null;
+  with_r: number; avg_r: number | null; sum_r: number | null; profit_factor: number | null; max_dd_r: number | null;
+  avg_mfe_r: number | null; avg_mae_r: number | null; tp: number; sl: number; ambiguous: number; avg_bars: number | null;
+};
+export type StatsTrade = {
+  id: string; symbol: string; side: "long" | "short"; alert_id: string | null; name: string; interval: string | null;
+  entry: number; t0: number; sl: number | null; tp: number | null; exit: number | null; t1: number | null;
+  reason: "tp" | "sl" | "reverse" | "close" | "open" | "no_data"; ambiguous: boolean; pts: number | null; r: number | null;
+  mfe: number; mae: number; mfe_r: number | null; mae_r: number | null; bars: number; eval_interval: string;
+};
+export type SignalStats = {
+  overall: StatsAgg; by_alert: (StatsAgg & { alert_id: string | null; symbol: string; name: string; sum_pts: number })[];
+  by_symbol: Record<string, StatsAgg & { sum_pts: number; interval: string | null }>;
+  trades: StatsTrade[]; skipped: number; errors: Record<string, string>; at: number; days: number;
+};
+/** Strategy lab + daily monitor (server/lab.py, server/monitor.py). */
+export type LabStats = { n: number; avg_r: number | null; sum_r: number | null; win_rate: number | null;
+  profit_factor: number | null; max_dd_r: number | null; ci: [number | null, number | null]; avg_bars: number | null };
+export type LabVerdict = "candidate" | "unproven" | "reject" | "insufficient";
+export type LabFamily = { family: string; name: string; params: Record<string, number | null>; label: string;
+  is: LabStats; oos: LabStats; oos_regime: Record<string, { n: number; avg_r: number | null; win_rate: number | null }>;
+  verdict: LabVerdict; oos_all_avg_r: number | null;
+  folds?: { start: number; label: string; n: number; avg_r: number | null }[]; stability?: number };
+export type LabResult = { interval: string; bars: number; from: number; split: number; to: number; tick: number; cost: number;
+  cost_src?: string; folds?: number;
+  configs: number; families: LabFamily[]; at: number };
+export type LabForward = { symbol: string; interval: string; family: string; label: string; params: Record<string, number | null>;
+  cost: number; since: number; promoted_at: number; oos: LabStats; stats: LabStats | null; open: number;
+  status: "testing" | "passed" | "failed"; decided_at?: number };
+export type LabState = {
+  enabled: boolean; hour: number; watch: { symbol: string; interval: string }[]; running: boolean; last_run: number | null;
+  results: Record<string, LabResult>; forward: Record<string, LabForward>; errors?: Record<string, string>;
+  health: { canary?: { ok: boolean; failed: string[] } | null; problems?: string[];
+    signals_24h?: { signals: number; blocked: number; filled: number; no_report: number } };
+  log: { at: number; text: string }[];
+};
+export type SignalSettings = {
+  enabled: boolean; accepted_at: number | null; webhook: string | null; has_secret: boolean; secret_hint: string | null;
+  file_dir: string | null; suggested_file_dirs: string[]; modes: Record<string, string>; secret?: string;
 };
 export type AlertCreate = Partial<Omit<Alert, "id" | "created" | "triggered_at" | "trigger_count" | "active">> & { symbol: string };
 export type IVHistory = { points: { ts: number; price: number; iv: number; em: number; dte: number; label: string }[]; rank: number | null; percentile: number | null };
@@ -121,7 +209,9 @@ export type ServerEvent =
   | { type: "alert_fired"; alert: Alert; price: number; text: string }
   | { type: "drawings"; symbol: string; drawings: unknown[]; client: string }
   | { type: "pro"; status: ProStatus }
-  | { type: "repaint"; check: RepaintCheck };
+  | { type: "repaint"; check: RepaintCheck }
+  | { type: "signal"; item: SignalItem }
+  | { type: "lab"; state: LabState };
 
 /** Fired when the server answers 401 (no/expired per-launch token cookie). */
 export const authEvents = new EventTarget();
@@ -156,7 +246,7 @@ export const api = {
       `/api/options/em?symbol=${encodeURIComponent(symbol)}&price=${price}`),
   alerts: (symbol = "") => getJson<Alert[]>(`/api/alerts?symbol=${encodeURIComponent(symbol)}`),
   createAlert: (a: AlertCreate) => send<Alert>("POST", "/api/alerts", a),
-  updateAlert: (id: string, patch: Partial<Pick<Alert, "price" | "price2" | "op" | "note" | "repeat" | "active" | "line" | "direction">>) =>
+  updateAlert: (id: string, patch: Partial<Pick<Alert, "price" | "price2" | "op" | "note" | "repeat" | "active" | "line" | "direction" | "action" | "expires_s">> & { risk?: Risk }) =>
     send<Alert>("PATCH", `/api/alerts/${id}`, patch),
   deleteAlert: (id: string) => send<{ ok: boolean }>("DELETE", `/api/alerts/${id}`),
   auth: () => getJson<{ required: boolean; ok: boolean }>("/api/auth"),
@@ -173,6 +263,16 @@ export const api = {
   ivHistory: (symbol: string, days = 30) => getJson<IVHistory>(`/api/options/iv_history?symbol=${encodeURIComponent(symbol)}&days=${days}`),
   notify: () => getJson<{ telegram: boolean; discord: boolean }>("/api/notify"),
   notifyTest: () => send<{ telegram: boolean; discord: boolean }>("POST", "/api/notify/test"),
+  signals: (limit = 50, symbol = "") => getJson<SignalItem[]>(`/api/signals?limit=${limit}${symbol ? `&symbol=${encodeURIComponent(symbol)}` : ""}`),
+  lab: () => getJson<LabState>("/api/lab"),
+  labConfigure: (p: { enabled?: boolean; hour?: number; watch?: { symbol: string; interval: string }[] }) => send<LabState>("PUT", "/api/lab", p),
+  labRun: () => send<{ started: boolean }>("POST", "/api/lab/run"),
+  signalStats: (days = 30) => getJson<SignalStats>(`/api/signals/stats?days=${days}`),
+  signalSummary: (limit = 200) => getJson<SignalSummary>(`/api/signals/summary?limit=${limit}`),
+  signalSettings: () => getJson<SignalSettings>("/api/settings/signals"),
+  saveSignalSettings: (p: { enabled?: boolean; accept_disclaimer?: boolean; webhook_url?: string; file_dir?: string; regenerate_secret?: boolean }) =>
+    send<SignalSettings>("PUT", "/api/settings/signals", p),
+  signalTest: () => send<Signal>("POST", "/api/signals/test"),
   pro: () => getJson<ProStatus>("/api/pro"),
   proLogin: () => send<ProStatus>("POST", "/api/pro/login"),
   proCancel: () => send<ProStatus>("DELETE", "/api/pro/login"),

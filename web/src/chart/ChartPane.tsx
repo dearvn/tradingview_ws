@@ -3,7 +3,8 @@ import {
   ColorType, CrosshairMode, HistogramSeries, LineSeries, LineStyle, createChart,
   type IChartApi, type IPriceLine, type ISeriesApi, type LogicalRange, type SeriesType, type UTCTimestamp,
 } from "lightweight-charts";
-import { api, barsKey, quoteKey, stream, studyKey, type Bar, type EM, type Quote, type StreamState, type StudyGraphics, type StudyRef, type StudySpec, type StudyTable } from "../api";
+import { api, barsKey, quoteKey, stream, studyKey, type Bar, type EM, type Quote, type SignalItem, type StreamState, type StudyGraphics, type StudyRef, type StudySpec, type StudyTable } from "../api";
+import { tradeMarks } from "./trades";
 import { StudyTables } from "./StudyTables";
 import { RepaintDialog, StudyAlertDialog } from "../StudyTools";
 import { StudyLayer, unsupportedKinds } from "./studies";
@@ -20,6 +21,13 @@ import { ContextMenu, type MenuState } from "./ContextMenu";
 import { ALERT_COLOR, IND_COLORS, PALETTE, type PaneConfig } from "./types";
 import type { CrosshairBus } from "./crosshair";
 import { t } from "../i18n";
+import { dragPosition, loadAccount, loadContract, newPosition, saveAccount, saveContract, sizingFor, type Account, type PositionDrawing } from "./position";
+
+/** Stop / target of a position drawing as distances from the entry, for a price alert's signal (server risk). */
+const positionRisk = (d: PositionDrawing, decimals: number) => ({
+  sl_mode: "points" as const, sl: Number(Math.abs(d.a.price - d.sl).toFixed(decimals)),
+  tp_mode: "points" as const, tp: Number(Math.abs(d.tp - d.a.price).toFixed(decimals)),
+});
 
 type TA = Record<string, { All: number | null; MA: number | null; Other: number | null }>;
 type Drag =
@@ -83,6 +91,30 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
   const [tables, setTables] = useState<Record<string, StudyTable[]>>({});
   const [studyTool, setStudyTool] = useState<{ kind: "alert" | "repaint"; uid: string } | null>(null);
 
+  const [account, setAccountRaw] = useState<Account>(loadAccount);
+  const [contract, setContractRaw] = useState<number | null>(() => loadContract(symbol));
+  useEffect(() => setContractRaw(loadContract(symbol)), [symbol]);
+  const setAccount = useCallback((a: Account) => { setAccountRaw(a); saveAccount(a); }, []);
+  const setContract = useCallback((v: number | null) => { setContractRaw(v); saveContract(symbol, v); }, [symbol]);
+  const sizing = useMemo(() => (quote.type ? sizingFor(symbol, quote, account, contract) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [symbol, quote.type, quote.pointvalue, quote.currency_code, account, contract]);
+  // signals of this symbol + what MT5 did with them (fills, exits), drawn on the chart
+  const [sigItems, setSigItems] = useState<SignalItem[]>([]);
+  const [showTrades, setShowTradesRaw] = useState(() => localStorage.getItem("chart:mt5trades") !== "0");
+  const setShowTrades = (v: boolean) => { setShowTradesRaw(v); localStorage.setItem("chart:mt5trades", v ? "1" : "0"); };
+  useEffect(() => {
+    let alive = true;
+    setSigItems([]);
+    api.signals(300, symbol).then((x) => alive && setSigItems(x)).catch(() => {});
+    const off = stream.onEvent((e) => {
+      if (e.type === "signal" && e.item.signal.symbol === symbol)
+        setSigItems((all) => [e.item, ...all.filter((x) => x.signal.id !== e.item.signal.id)]);
+    });
+    return () => { alive = false; off(); };
+  }, [symbol]);
+  const allMarks = useMemo(() => tradeMarks(sigItems), [sigItems]);
+  const marks = showTrades ? allMarks : [];
   const symAlerts = useMemo(() => al.alerts.filter((a) => a.symbol === symbol && a.active), [al.alerts, symbol]);
   const priceAlerts = useMemo(() => symAlerts.filter((a) => a.kind === "price"), [symAlerts]);
   const decimals = quote.pricescale ? Math.max(0, Math.round(Math.log10(quote.pricescale))) : 2;
@@ -152,8 +184,9 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
   const ix = useRef<{ pending: Pt | null; mouse: { x: number; y: number } | null; measure: [Pt, Pt] | null; drag: Drag | null }>({
     pending: null, mouse: null, measure: null, drag: null,
   });
-  const live = useRef({ tool, drawings, selected, interval, decimals, priceAlerts, symAlerts, chartType, options: props.options, active });
-  live.current = { tool, drawings, selected, interval, decimals, priceAlerts, symAlerts, chartType, options: props.options, active };
+  const tick = quote.pricescale ? (quote.minmov || 1) / quote.pricescale : 0;
+  const live = useRef({ tool, drawings, selected, interval, decimals, priceAlerts, symAlerts, chartType, options: props.options, active, sizing, tick, marks });
+  live.current = { tool, drawings, selected, interval, decimals, priceAlerts, symAlerts, chartType, options: props.options, active, sizing, tick, marks };
 
   // ------------------------------------------------------------ chart setup
   useEffect(() => {
@@ -444,7 +477,7 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
         options: L.options,
         alertedDrawings: new Set(L.symAlerts.map((a) => a.drawing_id).filter((x): x is string => !!x)),
         rangeAlerts: L.symAlerts.filter((a) => a.kind === "range").map((a) => ({ lo: Math.min(a.price, a.price2!), hi: Math.max(a.price, a.price2!), note: a.note })),
-        studyGraphics: Object.values(graphics.current),
+        studyGraphics: Object.values(graphics.current), sizing: L.sizing, trades: L.marks,
       });
       if (el.dataset.html !== html) { el.innerHTML = html; el.dataset.html = html; }
     };
@@ -464,6 +497,14 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
   }, [al, symbol, decimals]);
   const addDrawingAlert = useCallback(async (d: Drawing) => {
     if (d.kind === "hline") return addPriceAlert(d.price);
+    if (d.kind === "position") {
+      // price alert at the entry that sends a buy / sell signal with this stop and target (Signal out -> MT5)
+      const a = await al.create({ symbol, kind: "price", drawing_id: d.id, price: Number(d.a.price.toFixed(decimals)), op: "cross",
+        action: d.side === "long" ? "buy" : "sell", risk: positionRisk(d, decimals) });
+      if (a) al.toast({ text: t("🔔 {side} signal when price reaches {p} (SL {sl} · TP {tp})", { side: d.side === "long" ? "Buy" : "Sell",
+        p: d.a.price.toFixed(decimals), sl: d.sl.toFixed(decimals), tp: d.tp.toFixed(decimals) }), kind: "info", action: { label: t("Customize"), run: props.onOpenAlerts } });
+      return;
+    }
     if (d.kind === "trend") {
       const a = await al.create({ symbol, kind: "trend", drawing_id: d.id,
         line: { t1: d.a.time, p1: d.a.price, t2: d.b.time, p2: d.b.price, extend: !!d.extend } });
@@ -480,6 +521,8 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
       if (a.kind === "trend" && d.kind === "trend") al.update(a.id, { line: { t1: d.a.time, p1: d.a.price, t2: d.b.time, p2: d.b.price, extend: !!d.extend } });
       if (a.kind === "range" && d.kind === "rect") al.update(a.id, { price: Math.max(d.a.price, d.b.price), price2: Math.min(d.a.price, d.b.price) });
       if (a.kind === "price" && d.kind === "hline") al.update(a.id, { price: d.price });
+      if (a.kind === "price" && d.kind === "position")
+        al.update(a.id, { price: Number(d.a.price.toFixed(live.current.decimals)), action: d.side === "long" ? "buy" : "sell", risk: positionRisk(d, live.current.decimals) });
     }
   }, [al]);
 
@@ -529,6 +572,11 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
         longPress = window.setTimeout(() => { if (!ix.current.drag) openMenuAt(x, y, tol); }, 550);
       }
       if (L.tool === "cursor" && e.shiftKey) { setTool("measure"); st.pending = pt; st.measure = null; stop(); return; }
+      if (L.tool === "long" || L.tool === "short") {
+        const id = uid();
+        setDrawings((d) => [...d, newPosition(id, L.tool as "long" | "short", pt, bars.current, c.logicalToTime(c.timeToLogical(pt.time) + 20), PALETTE[0], L.tick)]);
+        setSelected(id); setTool("cursor"); stop(); return;
+      }
       if (L.tool === "hline") {
         const id = uid();
         setDrawings((d) => [...d, { id, kind: "hline", price: pt.price, color: PALETTE[0] }]);
@@ -576,7 +624,10 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
         if (L.active && L.tool !== "cursor") cur = "crosshair";
         else if (inPlot(p.x)) {
           if (alertAt(p.y, 1)) cur = "ns-resize";
-          else { const h = hitTest(L.drawings, coords(), p.x, p.y, chartRef.current!.timeScale().width()); if (h) cur = h.handle === "body" ? "move" : "pointer"; }
+          else {
+            const h = hitTest(L.drawings, coords(), p.x, p.y, chartRef.current!.timeScale().width());
+            if (h) cur = h.handle === "body" ? "move" : h.handle === "tp" || h.handle === "sl" ? "ns-resize" : h.handle === "t2" ? "ew-resize" : "pointer";
+          }
         }
         el.style.cursor = cur;
         return;
@@ -587,7 +638,8 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
       if (st.drag.kind === "alert") { setAlertDrag({ id: st.drag.id, price: st.drag.orig + (pt.price - st.drag.start) }); return; }
       const { hit, start, orig } = st.drag;
       const dt = pt.time - start.time, dp = pt.price - start.price;
-      const moved: Drawing = orig.kind === "hline" ? { ...orig, price: orig.price + dp }
+      const moved: Drawing = orig.kind === "position" ? dragPosition(orig, hit.handle as "tp" | "sl" | "t2" | "body", start, pt, live.current.tick)
+        : orig.kind === "hline" ? { ...orig, price: orig.price + dp }
         : hit.handle === "a" ? { ...orig, a: pt } : hit.handle === "b" ? { ...orig, b: pt }
         : { ...orig, a: { time: orig.a.time + dt, price: orig.a.price + dp }, b: { time: orig.b.time + dt, price: orig.b.price + dp } };
       setDrawings((ds) => ds.map((d) => (d.id === moved.id ? moved : d)), false);
@@ -642,9 +694,9 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
         setDrawings((d) => d.filter((x) => x.id !== id)); setSelected(null);
       } else if (e.altKey && e.code === "KeyA") {
         e.preventDefault(); const p = mousePrice(); if (p) addPriceAlert(p);
-      } else if (e.altKey && ["KeyH", "KeyT", "KeyR", "KeyB", "KeyM"].includes(e.code)) {
+      } else if (e.altKey && ["KeyH", "KeyT", "KeyR", "KeyB", "KeyM", "KeyL", "KeyS"].includes(e.code)) {
         e.preventDefault();
-        setTool(({ KeyH: "hline", KeyT: "trend", KeyR: "ray", KeyB: "rect", KeyM: "measure" } as const)[e.code as "KeyH"]);
+        setTool(({ KeyH: "hline", KeyT: "trend", KeyR: "ray", KeyB: "rect", KeyM: "measure", KeyL: "long", KeyS: "short" } as const)[e.code as "KeyH"]);
         ix.current.pending = null;
       }
     };
@@ -683,8 +735,16 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
       <Legend ref={legendRef} symbol={symbol} interval={interval} quote={quote} bar={hover ?? last} bars={bars.current}
         lastPx={lastPx} decimals={decimals} ind={ind} ta={ta} onBack={props.onBack} showSymbol={props.showSymbolInLegend}
         onSymbolClick={() => props.onOpenSearch("")}
-        extra={studies.length > 0 && (
+        extra={(studies.length > 0 || allMarks.length > 0) && (
           <div className="row studies">
+            {allMarks.length > 0 && (
+              <span className={`study-chip${showTrades ? "" : " off"}`}
+                title={t("Signals on this symbol and what MT5 did with them: ▲▼ signal, ○ fill, ■ exit (broker prices moved by the basis)")}>
+                <span className="name">{t("Signals & MT5 ({n})", { n: allMarks.length })}</span>
+                <button aria-label={showTrades ? t("Hide") : t("Show")} title={showTrades ? t("Hide") : t("Show")}
+                  onClick={() => setShowTrades(!showTrades)}>{showTrades ? "◉" : "◌"}</button>
+              </span>
+            )}
             {studies.map((s) => {
               const info = studyInfo[s.uid];
               const name = info?.title || s.name;
@@ -729,11 +789,14 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
       )}
       {sel && active && (
         <SelectionBar sel={sel} hasAlert={symAlerts.some((a) => a.drawing_id === sel.id)}
+          sizing={sizing} account={account} onAccount={setAccount} onContract={setContract}
           onPatch={(p) => { setDrawings((ds) => ds.map((d) => (d.id === sel.id ? ({ ...d, ...p } as Drawing) : d))); }}
           onAlert={() => addDrawingAlert(sel)}
           onClone={() => {
             const id = uid(), shift = (x: Pt): Pt => ({ time: x.time, price: x.price * 1.002 });
-            const copy: Drawing = sel.kind === "hline" ? { ...sel, id, price: sel.price * 1.002 } : { ...sel, id, a: shift(sel.a), b: shift(sel.b) };
+            const copy: Drawing = sel.kind === "hline" ? { ...sel, id, price: sel.price * 1.002 }
+              : sel.kind === "position" ? { ...sel, id, a: { ...sel.a, time: sel.t2 }, t2: sel.t2 + (sel.t2 - sel.a.time) }
+              : { ...sel, id, a: shift(sel.a), b: shift(sel.b) };
             setDrawings((d) => [...d, copy]); setSelected(id);
           }}
           onDelete={() => { setDrawings((d) => d.filter((x) => x.id !== sel.id)); setSelected(null); }} />

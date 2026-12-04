@@ -31,7 +31,7 @@ KEYRING_SERVICE = "tradingview_ws"
 KEYRING_USER = "secrets"
 
 SECRET_KEYS = ("tv_sessionid", "tv_sessionid_sign", "telegram_bot_token", "telegram_chat_id", "discord_webhook_url",
-               "pro_refresh_token", "pro_license")
+               "pro_refresh_token", "pro_license", "signal_webhook_url", "signal_secret")
 ENV_NAMES = {"tv_sessionid": "TV_SESSIONID", "tv_sessionid_sign": "TV_SESSIONID_SIGN",
              "telegram_bot_token": "TELEGRAM_BOT_TOKEN", "telegram_chat_id": "TELEGRAM_CHAT_ID",
              "discord_webhook_url": "DISCORD_WEBHOOK_URL"}

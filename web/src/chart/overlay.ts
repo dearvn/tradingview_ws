@@ -6,6 +6,8 @@ import { countdown } from "../chartkit";
 import { Coords, renderDrawings, renderMeasure, type Drawing, type Pt, type Tool } from "../drawings";
 import { EM_COLORS } from "../options";
 import { ALERT_COLOR, PALETTE } from "./types";
+import { newPosition, renderPositions, type PositionDrawing, type Sizing } from "./position";
+import { renderTrades, type TradeMark } from "./trades";
 
 export type OverlayInput = {
   c: Coords; width: number; top: number; plotH: number; bars: Bar[];
@@ -15,6 +17,8 @@ export type OverlayInput = {
   alertedDrawings: Set<string>;
   rangeAlerts: { lo: number; hi: number; note: string }[];
   studyGraphics: StudyGraphics[];
+  sizing: Sizing | null;
+  trades: TradeMark[];
 };
 
 export function renderOverlay(o: OverlayInput): string {
@@ -71,15 +75,26 @@ export function renderOverlay(o: OverlayInput): string {
     edge(y2, `🔔 ${r.lo.toFixed(o.decimals)}`, ALERT_COLOR);
   }
 
+  if (o.trades.length) html += renderTrades(o.trades, c, width, o.bars.length ? o.bars[o.bars.length - 1].time : null, o.decimals);
+  html += renderPositions(o.drawings.filter((d): d is PositionDrawing => d.kind === "position"), c, o.sizing, o.selected, o.decimals);
   html += renderDrawings(o.drawings, c, width, o.selected);
 
   // bell on drawings that have an alert attached
   for (const d of o.drawings) {
     if (!o.alertedDrawings.has(d.id) || d.kind === "hline") continue;
+    if (d.kind === "position") {
+      const x = c.x(d.a.time), y = c.y(d.a.price);
+      if (x !== null && y !== null) html += `<text x="${x - 18}" y="${y + 4}" font-size="12">🔔</text>`;
+      continue;
+    }
     const x = c.x(d.b.time), y = c.y(d.b.price);
     if (x !== null && y !== null) html += `<text x="${x + 8}" y="${y - 6}" font-size="12">🔔</text>`;
   }
 
+  if ((o.tool === "long" || o.tool === "short") && o.mouse) {
+    const p = c.pt(o.mouse.x, o.mouse.y);
+    if (p) html += `<g opacity=".6">${renderPositions([newPosition("_p", o.tool, p, o.bars, c.logicalToTime(c.timeToLogical(p.time) + 20), PALETTE[0])], c, o.sizing, null, o.decimals)}</g>`;
+  }
   if (o.pending && o.mouse) {
     const b = c.pt(o.mouse.x, o.mouse.y);
     if (b) {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, authEvents, loginFromUrl, stream, type Health, type Session, type StudyRef, type TvLayout, type TvScript } from "./api";
 import { TvLibrary, normInterval, type LibraryTab } from "./TvLibrary";
+import { LabPanel } from "./Lab";
 import { ChartPane, type PaneHandle } from "./chart/ChartPane";
 import { createCrosshairBus } from "./chart/crosshair";
 import { IND_DEFAULT, layoutCount, type Layout, type PaneConfig } from "./chart/types";
@@ -64,6 +65,7 @@ function Workspace() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [search, setSearch] = useState<string | null>(null);
   const [library, setLibrary] = useState<LibraryTab | null>(null);
+  const [labOpen, setLabOpen] = useState(false);
   const [ivInput, setIvInput] = useState<string | null>(null);
   const [prices, setPrices] = useState<Record<string, number | undefined>>({});
   const [session, setSession] = useState<Session | null>(null);
@@ -215,7 +217,7 @@ function Workspace() {
         optOn={optOn} setOptOn={setOptOn} emOn={emOn} setEmOn={setEmOn} strikesOn={strikesOn} setStrikesOn={setStrikesOn}
         isOption={activeIsOption} alertsCount={al.alerts.filter((a) => a.active).length} alertsOpen={alertsOpen} setAlertsOpen={setAlertsOpen}
         syncCrosshair={syncCrosshair} setSyncCrosshair={setSyncCrosshair} onBack={back} onSettings={() => setSettingsOpen(true)}
-        sessionBad={!!sessionBad} onLibrary={setLibrary}
+        sessionBad={!!sessionBad} onLibrary={setLibrary} onLab={() => setLabOpen(true)}
         onEmaAlert={() => al.create({ symbol: active.symbol, kind: "ema_cross", interval: active.interval, fast: 20, slow: 50, direction: "any" })
           .then((a) => a && al.toast({ text: t("🔔 EMA20 × EMA50 alert on {sym} {iv} (on bar close)", { sym: active.symbol, iv: active.interval }), kind: "info" }))} />
 
@@ -223,6 +225,7 @@ function Workspace() {
         {([
           ["cursor", "↖", t("Cursor (Esc)")], ["hline", "—", t("Horizontal line (Alt+H)")], ["trend", "╱", "Trend line (Alt+T)"],
           ["ray", "↗", "Ray (Alt+R)"], ["rect", "▭", t("Price range (Alt+B)")], ["measure", "⇕", t("Measure (Alt+M / Shift+click)")],
+          ["long", "⬆", t("Long position: size from your risk % (Alt+L)")], ["short", "⬇", t("Short position (Alt+S)")],
         ] as [Tool, string, string][]).map(([tl, icon, title]) => (
           <button key={tl} className={tool === tl ? "tool on" : "tool"} title={title} aria-label={title} onClick={() => setTool(tl)}>{icon}</button>
         ))}
@@ -281,6 +284,7 @@ function Workspace() {
             toast: (text, kind = "info") => al.toast({ text, kind }) }} />
       )}
       <Toasts s={al} onSymbol={pickSymbol} />
+      {labOpen && <LabPanel onClose={() => setLabOpen(false)} onSymbol={(s) => { pickSymbol(s); setLabOpen(false); }} />}
       {library && <TvLibrary initialTab={library} symbol={active.symbol} onApplyLayout={applyLayout} onAddScript={addScript}
         onClose={() => setLibrary(null)} />}
       {search !== null && <SymbolSearch initial={search} onPick={pickSymbol} onClose={() => setSearch(null)} />}

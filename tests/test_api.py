@@ -19,6 +19,7 @@ def client(tmp_path, monkeypatch):
     app_mod = importlib.reload(app_mod)
     monkeypatch.setattr(app_mod.alert_engine, "start", lambda: None)
     monkeypatch.setattr(app_mod.iv_history, "start", lambda: None)
+    monkeypatch.setattr(app_mod.monitor, "start", lambda: None)
     with TestClient(app_mod.app, base_url="http://127.0.0.1:8000") as c:
         yield c
 

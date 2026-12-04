@@ -68,7 +68,7 @@ def test_engine_fires_once_and_deactivates(engine):
 
 def test_engine_ema_cross_on_bar_close(engine):
     engine.create("CME_MINI:ES1!", "ema_cross", interval="5", fast=5, slow=20, direction="up")
-    mk = lambda closes: [{"close": c} for c in closes]  # noqa: E731
+    mk = lambda closes: [{"close": c, "datetime": i * 300} for i, c in enumerate(closes)]  # noqa: E731
     base = [10.0] * 60
     engine._on_bars("CME_MINI:ES1!", "5", mk(base + [10.0]))          # baseline (forming bar last)
     engine._on_bars("CME_MINI:ES1!", "5", mk(base + [11.0, 11.0]))    # bar 11 closed -> cross up

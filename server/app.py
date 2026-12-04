@@ -18,7 +18,7 @@ Browser protocol on /ws (JSON):
   <- {"type": "study_meta", "key", "spec", "inputs"}       (render spec, see tradingview_ws.pine.build_spec)
   <- {"type": "study_history" | "study_update", "key", "rows": [[time, p0|null, …], …]}
   <- {"type": "study_graphics", "key", "graphics": {labels, boxes, lines, tables, skipped}}  (pine.graphics_snapshot)
-  <- server events without key: alerts, alert_fired, drawings, repaint, pro
+  <- server events without key: alerts, alert_fired, drawings, repaint, pro, signal
 
 Security (see server/security.py): every /api and /ws call needs the per-launch token
 (cookie from POST /api/login, or Bearer), Host must be loopback/ALLOWED_HOSTS, foreign Origins are refused.
@@ -42,6 +42,10 @@ from . import security
 from .core import (DATA, LOOP, ROOT, SECRETS, JsonStore, broadcast, clear_session, clients, get_user,
                    session_cookies, session_error, set_session)
 from .alerts import AlertEngine, notify_channels, send_external
+from . import signals as sig_mod
+from . import sigstats
+from . import canary as canary_mod
+from .monitor import Monitor
 from .hubs import acquire, hub_key, hubs, release
 from .ivhistory import IVHistory
 from . import members as tv_members
@@ -55,9 +59,14 @@ from tradingview_ws.auth import TV_URL, USER_AGENT, TradingViewAuthError  # noqa
 log = logging.getLogger("server")
 app = FastAPI(title="tradingview_ws chart server")
 
-alert_engine = AlertEngine(os.path.join(DATA, "alerts.json"), lambda: get_user(), broadcast)
+signal_bus = sig_mod.SignalBus(os.path.join(DATA, "signals.db"),
+                               JsonStore(os.path.join(DATA, "signals.json"), {"enabled": False, "accepted_at": None}),
+                               SECRETS, broadcast)
+alert_engine = AlertEngine(os.path.join(DATA, "alerts.json"), lambda: get_user(), broadcast, signals=signal_bus)
 drawing_store = JsonStore(os.path.join(DATA, "drawings.json"), {})
 iv_history = IVHistory()
+monitor = Monitor(JsonStore(os.path.join(DATA, "lab.json"), {}), sigstats.fetch_bars, canary_mod.run,
+                  lambda: signal_bus.log.list(2000), send_external, broadcast)
 repaint_checks = RepaintChecks(broadcast)
 pro = pro_mod.Pro(SECRETS, on_change=lambda st: broadcast({"type": "pro", "status": st}))
 STARTED = time.time()
@@ -106,7 +115,9 @@ async def _startup():
         log.warning("APP_TOKEN not set - generated one for this run. Start with `python -m server` "
                     "(opens the browser logged in) or set APP_TOKEN.")
     await asyncio.to_thread(alert_engine.start)
+    signal_bus.start_reports()
     iv_history.start()
+    monitor.start()
     pro.start()
 
 
@@ -559,6 +570,11 @@ class AlertIn(BaseModel):
     name: Optional[str] = None
     note: str = ""
     repeat: bool = False
+    action: str = "none"
+    expires_s: Optional[int] = None
+    risk: Optional[dict[str, Any]] = None
+    family: Optional[str] = None
+    params: Optional[dict[str, Any]] = None
 
 
 class AlertPatch(BaseModel):
@@ -570,6 +586,9 @@ class AlertPatch(BaseModel):
     active: Optional[bool] = None
     line: Optional[dict[str, Any]] = None
     direction: Optional[str] = None
+    action: Optional[str] = None
+    expires_s: Optional[int] = None
+    risk: Optional[dict[str, Any]] = None
 
 
 @app.get("/api/alerts")
@@ -597,6 +616,8 @@ def update_alert(alert_id: str, a: AlertPatch):
         return alert_engine.update(alert_id, **a.model_dump())
     except KeyError:
         raise HTTPException(404, "alert not found")
+    except ValueError as e:
+        raise HTTPException(400, f"invalid alert: {e}")
 
 
 @app.delete("/api/alerts/{alert_id}")
@@ -614,6 +635,114 @@ def notify_status():
 def notify_test():
     send_external("✅ tradingview_ws: notification channel works")
     return notify_channels()
+
+
+# ------------------------------------------------------------------ signal out
+class SignalSettingsIn(BaseModel):
+    """None = keep. webhook_url / file_dir "" = remove."""
+    enabled: Optional[bool] = None
+    accept_disclaimer: bool = False
+    webhook_url: Optional[str] = None
+    file_dir: Optional[str] = None
+    regenerate_secret: bool = False
+
+
+@app.get("/api/signals")
+def list_signals(limit: int = 50, symbol: str = ""):
+    return signal_bus.log.list(max(1, min(500, limit)), symbol.upper() or None)
+
+
+@app.get("/api/signals/summary")
+def signals_summary(limit: int = 200):
+    return signal_bus.summary(max(1, min(1000, limit)))
+
+
+@app.get("/api/signals/stats")
+def signals_stats(days: int = 30):
+    """Replay the logged signals on TradingView bars: win rate, R, MFE / MAE (server/sigstats.py)."""
+    _tv_session()
+    now = time.time()
+    since = now - max(1, min(365, days)) * 86400
+    sigs = [it["signal"] for it in signal_bus.log.list(2000) if it["signal"]["created_at"] >= since]
+    out = sigstats.build_stats(sigs, sigstats.fetch_bars, now)
+    out["trades"] = out["trades"][:300]
+    out["days"] = days
+    return out
+
+
+# ------------------------------------------------------------------ strategy lab + daily monitor
+class LabIn(BaseModel):
+    enabled: Optional[bool] = None
+    hour: Optional[int] = None
+    watch: Optional[list[dict[str, Any]]] = None
+
+
+@app.get("/api/lab")
+def lab_state():
+    return monitor.state()
+
+
+@app.put("/api/lab")
+def lab_configure(body: LabIn):
+    try:
+        return monitor.configure(body.enabled, body.hour, body.watch)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/lab/run")
+def lab_run():
+    _tv_session()
+    return {"started": monitor.run_async()}
+
+
+@app.get("/api/settings/signals")
+def get_signal_settings():
+    return signal_bus.status()
+
+
+@app.put("/api/settings/signals")
+def put_signal_settings(body: SignalSettingsIn):
+    """The full secret is returned only in the answer that creates it."""
+    out = {}
+    if body.webhook_url is not None:
+        url = body.webhook_url.strip()
+        if url:
+            try:
+                sig_mod.check_webhook_url(url)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+        SECRETS.update(signal_webhook_url=url)
+    if body.file_dir is not None:
+        d = body.file_dir.strip()
+        if d:
+            try:
+                d = sig_mod.check_file_dir(d)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+        signal_bus.settings.data["file_dir"] = d or None
+        signal_bus.settings.save()
+    if body.enabled is not None:
+        st = signal_bus.settings
+        if body.enabled and not st.data.get("accepted_at"):
+            if not body.accept_disclaimer:
+                raise HTTPException(400, "accept the disclaimer to enable signal out")
+            st.data["accepted_at"] = time.time()
+        st.data["enabled"] = bool(body.enabled)
+        st.save()
+    if body.regenerate_secret or ((body.enabled or body.webhook_url) and not SECRETS.get("signal_secret")):
+        secret = sig_mod.new_secret()
+        SECRETS.update(signal_secret=secret)
+        out["secret"] = secret
+    return {**signal_bus.status(), **out}
+
+
+@app.post("/api/signals/test")
+def signal_test():
+    try:
+        return signal_bus.test()
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 # ------------------------------------------------------------------ Pro membership (see server/pro.py)

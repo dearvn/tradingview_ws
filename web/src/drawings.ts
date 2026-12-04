@@ -1,14 +1,16 @@
 import type { IChartApi, ISeriesApi, Logical, SeriesType } from "lightweight-charts";
 import type { Bar } from "./api";
+import { hitPosition, type PosHandle, type PositionDrawing } from "./chart/position";
 
 export type Pt = { time: number; price: number };
 type Style = { color: string; width?: number; dash?: boolean };
 export type Drawing =
   | ({ id: string; kind: "hline"; price: number } & Style)
   | ({ id: string; kind: "trend"; a: Pt; b: Pt; extend?: boolean } & Style)
-  | ({ id: string; kind: "rect"; a: Pt; b: Pt } & Style);
+  | ({ id: string; kind: "rect"; a: Pt; b: Pt } & Style)
+  | PositionDrawing;
 
-export type Tool = "cursor" | "hline" | "trend" | "ray" | "rect" | "measure";
+export type Tool = "cursor" | "hline" | "trend" | "ray" | "rect" | "measure" | "long" | "short";
 
 export const uid = () => Math.random().toString(36).slice(2, 10);
 
@@ -50,7 +52,12 @@ export class Coords {
   }
 
   x(t: number): number | null {
-    return this.chart.timeScale().logicalToCoordinate(this.timeToLogical(t) as Logical);
+    // lightweight-charts maps only whole logical indexes (a fractional one gives 0): interpolate between bars,
+    // e.g. a time inside a session break
+    const ts = this.chart.timeScale(), l = this.timeToLogical(t), f = Math.floor(l);
+    if (l === f) return ts.logicalToCoordinate(l as Logical);
+    const x0 = ts.logicalToCoordinate(f as Logical), x1 = ts.logicalToCoordinate((f + 1) as Logical);
+    return x0 === null || x1 === null ? null : x0 + (x1 - x0) * (l - f);
   }
   y(p: number): number | null {
     return this.series.priceToCoordinate(p);
@@ -70,7 +77,7 @@ function distToSegment(px: number, py: number, x1: number, y1: number, x2: numbe
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
-export type Hit = { id: string; handle: "a" | "b" | "body" };
+export type Hit = { id: string; handle: "a" | "b" | "body" | PosHandle };
 
 export function hitTest(ds: Drawing[], c: Coords, px: number, py: number, width: number, tol = 1): Hit | null {
   for (let i = ds.length - 1; i >= 0; i--) {
@@ -78,6 +85,11 @@ export function hitTest(ds: Drawing[], c: Coords, px: number, py: number, width:
     if (d.kind === "hline") {
       const y = c.y(d.price);
       if (y !== null && Math.abs(y - py) < 6 * tol) return { id: d.id, handle: "body" };
+      continue;
+    }
+    if (d.kind === "position") {
+      const h = hitPosition(d, c, px, py, tol);
+      if (h) return { id: d.id, handle: h };
       continue;
     }
     const ax = c.x(d.a.time), ay = c.y(d.a.price), bx = c.x(d.b.time), by = c.y(d.b.price);
@@ -105,7 +117,7 @@ const esc = (s: string) => s.replace(/[&<>]/g, (ch) => ({ "&": "&amp;", "<": "&l
 export function renderDrawings(ds: Drawing[], c: Coords, width: number, selected: string | null) {
   let out = "";
   for (const d of ds) {
-    if (d.kind === "hline") continue;
+    if (d.kind === "hline" || d.kind === "position") continue;
     const ax = c.x(d.a.time), ay = c.y(d.a.price), bx = c.x(d.b.time), by = c.y(d.b.price);
     if (ax === null || ay === null || bx === null || by === null) continue;
     const sel = d.id === selected;

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, stream, type AlertCreate, type RepaintCheck, type StudyCond, type StudyPlot, type StudyRef, type StudySpec } from "./api";
+import { api, stream, SIGNAL_ACTIONS, type AlertCreate, type Risk, type SignalAction, type RepaintCheck, type StudyCond, type StudyPlot, type StudyRef, type StudySpec } from "./api";
 import { ivLabel } from "./chart/types";
 import { t } from "./i18n";
+import { ACTION_LABEL } from "./alerts";
+import { EMPTY_RISK, RiskEditor } from "./RiskEditor";
 
 const SIGNAL = new Set(["shape", "char", "arrow", "alert"]);
 const LINE = new Set(["line", "histogram", "area", "step", "circles", "cross", "columns"]);
@@ -14,7 +16,23 @@ function useEscape(onClose: () => void) {
   }, [onClose]);
 }
 
-const plotLabel = (p: StudyPlot) => p.title || p.id;
+/** Plot name for menus. Shapes often share one title ("Shapes"), so add what the user sees on the chart:
+ *  the label text and the direction (▲ below the bar / ▼ above it), and the column when still ambiguous. */
+const plotName = (p: StudyPlot) => {
+  let s = p.title || p.id;
+  if (p.kind === "shape" || p.kind === "char" || p.kind === "arrow") {
+    const txt = p.text || p.char;
+    if (txt) s += ` "${txt}"`;
+    const down = /down/i.test(p.shape ?? "") || p.location === "AboveBar";
+    const up = /up/i.test(p.shape ?? "") || p.location === "BelowBar";
+    if (down !== up) s += down ? " ▼" : " ▲";
+  }
+  return s;
+};
+const plotLabel = (p: StudyPlot, all?: StudyPlot[]) => {
+  const s = plotName(p);
+  return all && all.filter((q) => q !== p && plotName(q) === s).length ? `${s} #${p.col}` : s;
+};
 const minutes = (iv: string) => (/^\d+$/.test(iv) ? +iv : iv.endsWith("H") ? +iv.slice(0, -1) * 60 : null);
 
 // ------------------------------------------------------------------ alert on an indicator
@@ -43,12 +61,14 @@ export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onCl
   const [value, setValue] = useState("0");
   const [repeat, setRepeat] = useState(true);
   const [note, setNote] = useState("");
+  const [action, setAction] = useState<SignalAction>("none");
+  const [risk, setRisk] = useState<Risk>(EMPTY_RISK);
   const [busy, setBusy] = useState(false);
   const name = spec.title || study.name;
 
   const submit = async () => {
     if (!plot) return;
-    let cond: StudyCond = { col: plot.col, op: "signal", title: plotLabel(plot) };
+    let cond: StudyCond = { col: plot.col, op: "signal", title: plotLabel(plot, spec.plots) };
     if (!isSignal) {
       const [o, ref] = OPS[op === "signal" ? "px_up" : op];
       cond = { ...cond, op: o, ref };
@@ -60,7 +80,7 @@ export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onCl
     }
     setBusy(true);
     const a = await onCreate({ symbol, kind: "study", interval, study: { id: study.id, version: study.version, inputs: study.inputs },
-      name, cond, repeat, note });
+      name, cond, repeat, note, action, risk: action === "buy" || action === "sell" ? risk : undefined });
     setBusy(false);
     if (a) onClose();
   };
@@ -78,10 +98,10 @@ export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onCl
             <span>{t("When")}</span>
             <select value={col ?? ""} onChange={(e) => setCol(+e.target.value)}>
               {signals.length > 0 && <optgroup label={t("Signals")}>
-                {signals.map((p) => <option key={p.col} value={p.col}>{plotLabel(p)}{p.kind === "alert" ? " (alertcondition)" : ""}</option>)}
+                {signals.map((p) => <option key={p.col} value={p.col}>{plotLabel(p, spec.plots)}{p.kind === "alert" ? " (alertcondition)" : ""}</option>)}
               </optgroup>}
               {lines.length > 0 && <optgroup label={t("Plots")}>
-                {lines.map((p) => <option key={p.col} value={p.col}>{plotLabel(p)}</option>)}
+                {lines.map((p) => <option key={p.col} value={p.col}>{plotLabel(p, spec.plots)}</option>)}
               </optgroup>}
             </select>
           </label>
@@ -102,6 +122,17 @@ export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onCl
             <input type="checkbox" checked={repeat} onChange={() => setRepeat(!repeat)} />
             {t("Every time (at most once per bar)")}
           </label>
+          <label className="field">
+            <span>{t("Trade signal")}</span>
+            <select value={action} onChange={(e) => setAction(e.target.value as SignalAction)}>
+              {SIGNAL_ACTIONS.map((x) => <option key={x} value={x}>{t(ACTION_LABEL[x])}</option>)}
+            </select>
+          </label>
+          {(action === "buy" || action === "sell") && <label className="field">
+            <span>{t("Stop / target")}</span>
+            <RiskEditor value={risk} onChange={setRisk} plots={lines.map((p) => ({ col: p.col, title: plotLabel(p, spec.plots) }))} />
+          </label>}
+          {action !== "none" && <p className="muted small">{t("Also sent to your webhook as a {a} signal (Settings → Signal out). Your own EA / strategy decides whether to trade.", { a: t(ACTION_LABEL[action]) })}</p>}
           <p className="muted small">
             {t("Checked on the server at every closed {iv} bar, also when this window is closed. A signal that appears and disappears inside a bar does not fire.",
               { iv: ivLabel(interval) })}
@@ -136,6 +167,7 @@ export function RepaintDialog({ symbol, interval, study, name, onClose }: {
   const [check, setCheck] = useState<RepaintCheck | null | undefined>(undefined);
   const [bars, setBars] = useState(20);
   const [error, setError] = useState("");
+  const [min, setMin] = useState(false);
 
   useEffect(() => {
     api.repaintChecks()
@@ -159,12 +191,27 @@ export function RepaintDialog({ symbol, interval, study, name, onClose }: {
   const changed = useMemo(() => (check?.plots ?? []).filter((p) => p.changed > 0 && !p.hidden), [check]);
   const fmt = (v: number | null) => (v == null ? "na" : Math.abs(v) >= 1000 ? v.toFixed(2) : String(+v.toPrecision(6)));
 
+  if (min) {
+    const v = check && check.verdict !== "pending" ? VERDICT[check.verdict] : null;
+    return (
+      <button className="repaint-pill" onClick={() => setMin(false)} title={t("Repaint check · {name}", { name })}>
+        {check?.state === "running" && !v ? <span className="spinner" /> : "⟲"}
+        <span className="repaint-pill-name">{name}</span>
+        {check && <span className="muted">{check.bars}/{check.target}</span>}
+        {v && <span className={`badge ${v[0]}`}>{t(v[1])}</span>}
+      </button>
+    );
+  }
+
   return (
-    <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal study-tool" onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-label={t("Repaint check")}>
+    <div className="repaint-dock">
+      <div className="modal study-tool" role="dialog" aria-label={t("Repaint check")}>
         <div className="tvlib-head">
           <b>{t("Repaint check · {name}", { name })}</b>
-          <button className="chip" onClick={onClose} aria-label={t("Close")}>✕</button>
+          <span>
+            <button className="chip" onClick={() => setMin(true)} aria-label={t("Minimize")} title={t("Minimize")}>▁</button>{" "}
+            <button className="chip" onClick={onClose} aria-label={t("Close")}>✕</button>
+          </span>
         </div>
         <p className="muted small">{symbol} · {ivLabel(interval)}</p>
         {error && <div className="pane-banner bad tvlib-error">⚠ {error}</div>}

@@ -16,7 +16,7 @@ log = logging.getLogger("hubs")
 QUOTE_FIELDS_UI = ("lp", "lp_time", "ch", "chp", "bid", "ask", "volume", "update_mode",
                    "current_session", "description", "exchange", "type", "pricescale",
                    "minmov", "currency_code", "short_name", "symbol", "received_at",
-                   "prev_close_price", "has_settlement", "timezone")
+                   "prev_close_price", "has_settlement", "timezone", "pointvalue")
 
 
 class Hub:

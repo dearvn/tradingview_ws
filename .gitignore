@@ -11,3 +11,7 @@ desktop/build/
 desktop/node_modules/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+
+# internal notes and draft posts (not shipped)
+docs/research/
+docs/posts/

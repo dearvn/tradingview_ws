@@ -147,7 +147,7 @@ export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onCl
             <RiskEditor value={risk} onChange={setRisk} plots={lines.map((p) => ({ col: p.col, title: plotLabel(p, spec.plots) }))} />
           </label>}
           {action !== "none" && <p className="muted small">{t("Also sent to your webhook as a {a} signal (Settings → Signal out). Your own EA / strategy decides whether to trade.", { a: t(ACTION_LABEL[action]) })}</p>}
-          {blocked && <div className="pane-banner bad tvlib-error">
+          {blocked && <div className="pane-banner bad tvlib-error repaint-block">
             <b>⛔ {t("This indicator repaints")}</b>{" "}
             {check!.verdict === "repaints"
               ? t("Its repaint check ({n} bars) found buy / sell signals that changed after the bar closed: {list}.", { n: check!.bars, list: repaintHit.map((p) => p.title).join(", ") })

@@ -417,3 +417,7 @@ label.check { display: inline-flex; align-items: center; gap: 5px; cursor: point
 .bt-mode { gap: 6px; }
 .bt-scan td:nth-child(2) { white-space: normal; min-width: 160px; }
 .bt-more { align-self: flex-start; }
+
+/* repaint warning in the indicator-alert dialog: one text block, the confirmation on its own line */
+.repaint-block { display: block; line-height: 1.45; }
+.repaint-block .check { display: flex; align-items: center; gap: 6px; margin-top: 8px; }

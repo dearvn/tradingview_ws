@@ -385,3 +385,27 @@ def test_lone_peak_is_not_promising():
     assert rob["tested"] == 12 and rob["fragile"] and out["verdict"] == "unproven"
     assert any(w["code"] == "fragile" for w in out["warnings"])
     assert [x for x in rob["neighbours"] if x.get("error")][0]["avg_r"] is None
+
+
+def test_source_lint_overrides_a_clean_replay():
+    """Point in time cannot see higher-timeframe lookahead or timenow: the source can."""
+    from server import pinelint
+    bars = pinebt.closed_bars(_random_market(600))
+    rows = rows_for(bars, set(range(10, 590, 9)))
+    rule = pinebt.clean_rule(LONG)
+    win, older = pinebt.pit_times(bars, rows, rule, 100, 20)
+    pit_recs = _pit_from(bars, rows, win + older)        # history == point in time on every bar
+    head = "//@version=5\nindicator(\"x\")\n"
+    leak = pinelint.lint(head + 'l = request.security(syminfo.tickerid, "60", low, lookahead = barmerge.lookahead_on)\n')
+    out = pinebt.run(bars + [bars[-1]], rows, "60", rule, None, cost=0, pit=pit_recs, window=win, lint=leak)
+    codes = {w["code"] for w in out["warnings"]}
+    assert out["verdict"] == "repaints" and "source_leak" in codes and out["lint"] is leak
+    # lookahead_off on a higher timeframe: not a leak, but the clean point-in-time result proves nothing
+    off = pinelint.lint(head + "o = request.security(syminfo.tickerid, '10', open)\n")
+    out = pinebt.run(bars + [bars[-1]], rows, "60", rule, None, cost=0, pit=pit_recs, window=win, lint=off)
+    codes = {w["code"] for w in out["warnings"]}
+    assert out["verdict"] != "repaints" and {"pit_blind", "repaint_unchecked"} <= codes
+    # a clean source keeps the point-in-time result as the repaint check
+    clean = pinelint.lint(head + "plot(close)\n")
+    out = pinebt.run(bars + [bars[-1]], rows, "60", rule, None, cost=0, pit=pit_recs, window=win, lint=clean)
+    assert not {"pit_blind", "repaint_unchecked", "source_leak"} & {w["code"] for w in out["warnings"]}

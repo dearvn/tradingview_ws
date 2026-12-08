@@ -168,8 +168,13 @@ export type RepaintCheck = {
 /** Backtest of a Pine indicator on TradingView history (server/pinebt.py). */
 export type BtStats = { n: number; avg_r: number | null; avg_r_gross: number | null; sum_r: number | null; win_rate: number | null;
   profit_factor: number | null; max_dd_r: number | null; ci: [number | null, number | null]; avg_bars: number | null; ambiguous: number };
-export type BtWarning = { code: "repaint_unchecked" | "repaints" | "repaint_values" | "intrabar" | "live_mismatch" | "fill" | "cost" | "same_bar" | "unstable" | "few_trades" | "blocked" | "pit_repaint" | "pit_drift" | "placebo" | "trials" | "fragile";
+export type BtWarning = { code: "repaint_unchecked" | "repaints" | "repaint_values" | "intrabar" | "live_mismatch" | "fill" | "cost" | "same_bar" | "unstable" | "few_trades" | "blocked" | "pit_repaint" | "pit_drift" | "placebo" | "trials" | "fragile" | "source_leak" | "pit_blind";
   [k: string]: unknown };
+/** Static check of the script's source (server/pinelint.py); null when TradingView does not share the source. */
+export type LintFinding = { code: "future_leak" | "htf_mismatch" | "timenow" | "negative_offset" | "drawn_back" | "deletes_drawings" |
+  "every_tick" | "varip" | "unconfirmed_alerts" | "fixed_utc" | "v6_margin" | "v6_short_circuit";
+  severity: "error" | "warn" | "info"; line: number; text: string; [k: string]: unknown };
+export type PineLint = { version: number | null; kind: string; findings: LintFinding[]; counts: { error: number; warn: number; info: number }; pit_blind: boolean };
 /** The same trades entered at random bars (server/pinebt.placebo): p = chance random entries do as well. */
 export type BtPlacebo = { runs: number; avg_r: number; win_rate: number; p95: number; real: number; p: number };
 /** Variants of one indicator backtested on one chart (server/trials.py). */
@@ -190,7 +195,7 @@ export type Backtest = {
   repaint: "unchecked" | "pending" | "clean" | "intrabar" | "values" | "repaints"; repaint_check: string | null; live_alerts: number;
   reconcile: { from: number; to: number; live: number; history: number; matched: number; n_live_only: number; n_history_only: number;
     live_only: [number, string][]; history_only: [number, string][] } | null;
-  verdict: "promising" | "unproven" | "no_edge" | "insufficient" | "repaints"; warnings: BtWarning[]; placebo: BtPlacebo | null;
+  verdict: "promising" | "unproven" | "no_edge" | "insufficient" | "repaints"; warnings: BtWarning[]; placebo: BtPlacebo | null; lint?: PineLint | null;
   /** k = distinct variants tried on this chart (this one included); ci = interval at alpha = 0.05 / k */
   trials: { k: number; alpha: number; ci: [number | null, number | null] | null }; trial_log?: BtTrialLog;
   robustness: BtRobustness | null;
@@ -208,7 +213,7 @@ export type BtScanSignal = { col: number; title: string; text: string; kind: str
   verdict: "promising" | "unproven" | "no_edge" | "insufficient" | "repaints" | "silent" };
 export type BtScan = { mode: "scan"; symbol: string; name: string; interval: string; bars: number; from: number; to: number;
   cost: number; cost_src: string; tested: number; candidates: number; alpha: number; hold: number; k_atr: number; tp_r: number;
-  own_risk: boolean; signals: BtScanSignal[]; pit: Backtest["pit"]; trials: number; trial_log?: BtTrialLog };
+  own_risk: boolean; signals: BtScanSignal[]; pit: Backtest["pit"]; trials: number; trial_log?: BtTrialLog; lint?: PineLint | null };
 export type SignalGuess = { col: number; side: "buy" | "sell" | "exit" | null; score: number; why: string[] };
 export type BtJob = { id: string; symbol: string; interval: string; state: "running" | "done" | "error"; stage: "history" | "verify" | "robust" | null;
   done: number; total: number; started: number; result: Backtest | BtScan | null; error: string | null; name?: string };

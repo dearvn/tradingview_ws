@@ -33,7 +33,7 @@ Nothing here places orders or is advice.
 import math
 import random
 
-from . import lab, sigstats
+from . import lab, pinelint, sigstats
 from .lab import PLACEBO_P, PLACEBO_RUNS, placebo  # noqa: F401  (also used by the tests)
 from .signals import compute_levels, interval_seconds, plots_of
 from .studywatch import study_hit, truthy, val
@@ -384,8 +384,13 @@ def robustness(center, neighbours):
                 (k for k, g in groups.items() if g is worst), None)}
 
 
-def verdict(main, half, repaint, recon, pv=None, plc=None, tri=None, rob=None):
-    """promising | unproven | no_edge | insufficient | repaints (worst first)."""
+def verdict(main, half, repaint, recon, pv=None, plc=None, tri=None, rob=None, lint=None):
+    """promising | unproven | no_edge | insufficient | repaints (worst first).
+
+    lint: server/pinelint.py result of the script's source - an error there (lookahead into a higher timeframe,
+    timenow) means history is not what the script showed live, whatever the replay says."""
+    if pinelint.leaks(lint):
+        return "repaints"
     if repaint == "repaints" or (recon and (recon["n_live_only"] or recon["n_history_only"])):
         return "repaints"
     if pv and (pv["only_history"] or pv["only_pit"]):
@@ -407,15 +412,24 @@ def beats_placebo(plc, alpha):
     return plc is None or plc["p"] <= alpha
 
 
-def warnings(by_fill, half, repaint, recon, cost_src, entries=0, blocked=0, pv=None, plc=None, tri=None, rob=None):
+def warnings(by_fill, half, repaint, recon, cost_src, entries=0, blocked=0, pv=None, plc=None, tri=None, rob=None,
+             lint=None):
     """Codes + numbers the UI turns into sentences: why the live result may be worse than this."""
     w = []
+    leaks = pinelint.leaks(lint)
+    if leaks:
+        w.append({"code": "source_leak", "count": len(leaks),
+                  "items": [{"code": f["code"], "line": f["line"]} for f in leaks[:5]]})
     if pv and (pv["only_history"] or pv["only_pit"]):
         w.append({"code": "pit_repaint", "only_history": pv["only_history"], "only_pit": pv["only_pit"],
                   "checked": pv["checked"]})
     if pv and pv["drift"]:
         w.append({"code": "pit_drift", "count": pv["drift"], "checked": pv["checked"]})
-    pit_ok = bool(pv and pv["checked"])
+    # point in time cannot see request.security lookahead or timenow: a clean result there proves nothing
+    blind = bool(lint and lint.get("pit_blind"))
+    if blind and pv and pv["checked"] and not leaks:
+        w.append({"code": "pit_blind"})
+    pit_ok = bool(pv and pv["checked"]) and not blind
     if blocked and blocked >= 0.1 * max(1, entries):
         # same as live: an alert whose stop / target cannot be placed is blocked, never sent without it
         w.append({"code": "blocked", "count": blocked, "of": entries})
@@ -457,7 +471,7 @@ def warnings(by_fill, half, repaint, recon, cost_src, entries=0, blocked=0, pv=N
 
 
 def run(bars, rows, interval, rule, risk=None, cost=None, cost_src=None, repaint=None, live=None,
-        pit=None, window=None, trials=1, input_runs=None):
+        pit=None, window=None, trials=1, input_runs=None, lint=None):
     """Everything above for one (symbol, interval, indicator) -> report dict (``trades`` = next-open fills).
 
     pit / window: point-in-time records ({time: record}) and the bar times of the exact window. Adds
@@ -465,7 +479,8 @@ def run(bars, rows, interval, rule, risk=None, cost=None, cost_src=None, repaint
     as they were at the close next to the history replay of the same bars.
     trials: distinct variants of this indicator backtested on this chart, this one included (server/trials.py).
     input_runs: [{label, id, bars, rows} | {label, id, error}] - the indicator recomputed with one input moved
-    (input_neighbours); the stop / target neighbours are replayed here."""
+    (input_neighbours); the stop / target neighbours are replayed here.
+    lint: server/pinelint.py result of the script's source (None when the source is not readable)."""
     iv_s = interval_seconds(interval) or 300
     bars = closed_bars(bars)
     if len(bars) < 100:
@@ -523,9 +538,10 @@ def run(bars, rows, interval, rule, risk=None, cost=None, cost_src=None, repaint
         "fills": by_fill, "halves": half, "regimes": regimes(trades["next_open"], bars),
         "signals": len(events), "blocked": blocked, "repaint": repaint or "unchecked", "reconcile": recon,
         "placebo": plc, "trials": tri, "robustness": rob,
-        "verdict": verdict(main, half, repaint, recon, pv, plc, tri, rob),
+        "verdict": verdict(main, half, repaint, recon, pv, plc, tri, rob, lint),
         "warnings": warnings(by_fill, half, repaint, recon, cost_src or "given",
-                             sum(a in ("buy", "sell") for _, a in events), blocked, pv, plc, tri, rob),
+                             sum(a in ("buy", "sell") for _, a in events), blocked, pv, plc, tri, rob, lint),
+        "lint": lint,
         "trades": sorted(trades["next_open"], key=lambda t: t["t0"], reverse=True)[:300],
         "equity": _equity(trades["next_open"]),
     }

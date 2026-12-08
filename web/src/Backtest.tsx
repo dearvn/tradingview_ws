@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, stream, type Backtest, type BtJob, type BtScan, type BtScanSignal, type SignalGuess, type BtCond, type BtPlacebo, type BtRobustness, type BtRule, type BtTrial, type BtTrialLog, type BtStats, type BtWarning, type Risk, type StudyRef, type StudySpec } from "./api";
+import { api, stream, type Backtest, type BtJob, type BtScan, type BtScanSignal, type SignalGuess, type BtCond, type BtPlacebo, type BtRobustness, type BtRule, type BtTrial, type BtTrialLog, type BtStats, type BtWarning, type LintFinding, type PineLint, type Risk, type StudyRef, type StudySpec } from "./api";
 import { ivLabel } from "./chart/types";
 import { t } from "./i18n";
 import { EMPTY_RISK, RiskEditor } from "./RiskEditor";
@@ -44,9 +44,46 @@ function warningText(w: BtWarning): string {
       ? "Moving the indicator's inputs 20% gives {m} on average (median) vs {c} here, {s} of the variants positive: a lone peak, the edge is in this exact setting, not in the idea."
       : "Moving the stop / target 20% gives {m} on average (median) vs {c} here, {s} of the variants positive: a lone peak, the edge is in these exact exits, not in the signal.",
       { m: r2(w.median as number), c: r2(w.center as number), s: pct(w.share as number) });
+    case "source_leak": return t("The script's source reads the future ({n} place(s), see the source check below): history shows what live trading never could, so this backtest is not real.", { n: String(w.count) });
+    case "pit_blind": return t("The point-in-time check came out clean, but it cannot see request.security on a higher timeframe or timenow, which this script uses. Only the live repaint check (⟲) proves it.");
     case "blocked": return t("{n} of {of} entries were skipped because the stop / target landed on the wrong side of the price — live alerts block them the same way. Pick another stop.", { n: String(w.count), of: String(w.of) });
   }
   return w.code;
+}
+
+function lintText(f: LintFinding): string {
+  switch (f.code) {
+    case "future_leak": return t("Higher timeframe read with lookahead_on and no [1]: every historical bar sees the FINAL value of a bar that had not closed yet. Use expr[1] with lookahead_on.");
+    case "htf_mismatch": return t("Higher timeframe read with lookahead_off: in history the value changes on the last chart bar of each higher-timeframe bar, live on the first. Use expr[1] with lookahead_on (open needs no [1]).");
+    case "timenow": return t("Uses timenow (the wall clock): the same historical bar gives a different result depending on when the chart is loaded.");
+    case "negative_offset": return t("Plotted with a negative offset: the mark is drawn bars before the moment it was known.");
+    case "drawn_back": return t("A label / line is created at an earlier bar than the one that decides it: on the chart it looks earlier than it was.");
+    case "deletes_drawings": return t("Deletes drawings it made earlier: a mark you saw live can vanish from history.");
+    case "every_tick": return t("calc_on_every_tick: orders and alerts happen inside the bar live, at the close in the backtest.");
+    case "varip": return t("varip keeps values across ticks: live and history can differ.");
+    case "unconfirmed_alerts": return t("Alerts without barstate.isconfirmed: they can fire on a signal that is gone when the bar closes.");
+    case "fixed_utc": return t("Fixed UTC/GMT offset for sessions: one hour off during daylight saving. Use a zone like America/New_York.");
+    case "v6_margin": return t("Pine v6 strategy without margin_long / margin_short: the default 100% margin rejects index futures orders on a small account (0 trades).");
+    case "v6_short_circuit": return t("A ta.* call after and / or: Pine v6 may skip it on some bars and corrupt its history. Assign it to a variable first.");
+  }
+  return f.code;
+}
+
+/** What the source shows that replaying history cannot (server/pinelint.py). */
+function SourceCheck({ lint }: { lint: PineLint | null | undefined }) {
+  if (lint === undefined) return null;
+  if (lint === null) return <p className="muted small">{t("Source check: TradingView does not share this script's source (invite-only or protected).")}</p>;
+  const shown = lint.findings.filter((f) => f.severity !== "info").concat(lint.findings.filter((f) => f.severity === "info"));
+  return (
+    <>
+      <b className="small">{t("Source check")}</b>{" "}
+      <span className="muted small">{lint.findings.length ? t("{e} error(s), {w} warning(s), {i} note(s)", { e: String(lint.counts.error), w: String(lint.counts.warn), i: String(lint.counts.info) }) : t("nothing found")}</span>
+      {shown.length > 0 && <ul className="bt-warn small">{shown.slice(0, 12).map((f, i) => (
+        <li key={i}><span className={f.severity === "error" ? "dn" : f.severity === "warn" ? "warn-text" : "muted"}>{t("line {n}", { n: String(f.line) })}</span>{" "}{lintText(f)}{f.text && <code className="muted"> {f.text}</code>}</li>))}
+        {shown.length > 12 && <li className="muted">{t("+{n} more", { n: String(shown.length - 12) })}</li>}
+      </ul>}
+    </>
+  );
 }
 
 const pv = (p: number) => (p < 0.001 ? "<0.001" : p.toFixed(3));
@@ -162,6 +199,7 @@ function ScanResult({ r, onUse, symbol, studyId }: { r: BtScan; onUse: (x: BtSca
         {" · "}{t("{n} signals traded, interval {p}% each", { n: String(r.tested), p: String(+(100 - r.alpha * 100).toFixed(3)) })}
       </span>
       <Tries log={r.trial_log} symbol={symbol} interval={r.interval} id={studyId} />
+      <SourceCheck lint={r.lint} />
       <table className="repaint-table bt-table bt-scan">
         <thead><tr><th></th><th>{t("Signal")}</th><th>{t("Trades")}</th><th>{t("Win")}</th><th>{t("Avg")}</th><th>{t("Interval")}</th><th>{t("Halves")}</th><th title={t("Average R of random entries with the same exits; p = chance they do as well")}>{t("Random")}</th><th>{t("At close")}</th><th></th></tr></thead>
         <tbody>{shown.map((x) => {
@@ -375,6 +413,7 @@ export function BacktestDialog({ symbol, interval, study, spec, onClose }: {
             <b className="small">{t("Why live trading may differ")}</b>
             <ul className="bt-warn small">{res.warnings.map((w, i) => <li key={i}>{warningText(w)}</li>)}</ul>
           </>}
+          <SourceCheck lint={res.lint} />
           {res.reconcile && <p className="small">
             {t("Live alerts vs history since {d}: {m} matched, {a} only live, {b} only in history.",
               { d: day(res.reconcile.from), m: String(res.reconcile.matched), a: String(res.reconcile.n_live_only), b: String(res.reconcile.n_history_only) })}

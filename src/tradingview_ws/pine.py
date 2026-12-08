@@ -84,6 +84,17 @@ def script_meta(pine_id, version, session_id, session_sign=None):
     return meta
 
 
+def script_source(pine_id, version, session_id, session_sign=None):
+    """Pine source of a script the user can read (their own); None for protected / invite-only ones."""
+    url = f"{PINE_URL}/get/{urllib.parse.quote(pine_id, safe='')}/{urllib.parse.quote(str(version or 'last'), safe='.')}"
+    try:
+        j = _get(url, session_id, session_sign).json()
+    except Exception:
+        return None
+    src = j.get("source") if isinstance(j, dict) else None
+    return src if isinstance(src, str) and src.strip() else None
+
+
 def study_params(pine_id, meta, inputs=None):
     """create_study payload: compiled IL + every ``in_N`` input (saved/overridden values win over defaults)."""
     defaults = (meta.get("defaults") or {}).get("inputs") or {}

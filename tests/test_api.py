@@ -45,3 +45,11 @@ def test_ws_rejects_without_token(client):
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/ws") as ws:
             ws.receive_json()
+
+
+def test_pine_lint_pasted_source(client):
+    client.post("/api/login", json={"token": "s3cret"})
+    src = '//@version=5\nindicator("x")\nl = request.security(syminfo.tickerid, "60", low, lookahead = barmerge.lookahead_on)\n'
+    r = client.post("/api/pine/lint", json={"source": src})
+    assert r.status_code == 200 and r.json()["findings"][0]["code"] == "future_leak" and r.json()["pit_blind"]
+    assert client.post("/api/pine/lint", json={}).status_code == 400

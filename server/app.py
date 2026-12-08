@@ -53,6 +53,7 @@ from .ivhistory import IVHistory
 from . import members as tv_members
 from .studywatch import RepaintChecks, fetch_history
 from . import pinebt
+from . import pinelint
 from . import sigclass
 from . import pit as pit_mod
 from . import trials as trials_mod
@@ -545,6 +546,16 @@ def _input_neighbours(job, symbol, iv, study, body):
     return out
 
 
+def _source_lint(study):
+    """pinelint of the script's source, or None when TradingView does not give the source (invite-only / protected)."""
+    try:
+        src = pine.script_source(study["id"], study.get("version"), *session_cookies())
+    except Exception as e:
+        log.info("no source for %s: %s", study.get("id"), e)
+        return None
+    return pinelint.lint(src) if src else None
+
+
 def _bt_run(job, body, study, rule, risk):
     symbol, iv, h = job["symbol"], body.interval, study_hash(study)
     fam = trials_mod.family_key(study, symbol, iv)
@@ -553,6 +564,7 @@ def _bt_run(job, body, study, rule, risk):
         rows, bars, spec = fetch_history(symbol, iv, study, candles=max(300, min(int(body.bars), 5000)),
                                          timeout=120, settle=4.0)
         _bt_update(job, name=spec.get("title") or "")
+        lint = _source_lint(study)
         recs, window, pit_info = None, None, None
         n_win, n_old = max(0, min(body.verify_window, 300)), max(0, min(body.verify_older, 100))
         cost = sig_mod.cost_by_root(signal_bus.log.list(2000)).get(sig_mod.root_of(symbol))
@@ -578,7 +590,7 @@ def _bt_run(job, body, study, rule, risk):
                     trial_log.record(fam, var[(x["col"], x["side"])], "signal", f"{x['side']} #{x['col']} {x['title']}",
                                      x["verdict"], x["stats"]["n"], x["stats"]["avg_r"])
             out.update(mode="scan", symbol=symbol, name=spec.get("title") or "", pit=pit_info,
-                       trial_log=_trial_brief(fam))
+                       trial_log=_trial_brief(fam), lint=lint)
             _bt_update(job, state="done", stage=None, result=out)
             return
         if n_win or n_old:
@@ -603,7 +615,7 @@ def _bt_run(job, body, study, rule, risk):
         out = pinebt.run(bars, rows, iv, rule, risk, **cost_kw,
                          repaint=pinebt.repaint_for_rule(checks[0] if checks else None, rule, risk),
                          live=live, pit=recs, window=window, trials=trial_log.count(fam, [variant]),
-                         input_runs=input_runs)
+                         input_runs=input_runs, lint=lint)
         main = out["fills"]["next_open"]
         trial_log.record(fam, variant, "backtest", _rule_label(rule, risk), out["verdict"], main["n"], main["avg_r"])
         out.update(mode="backtest", symbol=symbol, name=spec.get("title") or "", rule=rule, risk=risk, pit=pit_info,
@@ -651,6 +663,28 @@ def pine_backtest(body: PineBacktestIn):
         _bt_jobs[job["id"]] = job
     threading.Thread(target=_bt_run, args=(job, body, study, rule, risk), daemon=True, name=f"pinebt:{job['id']}").start()
     return {k: v for k, v in job.items() if k != "cancel"}
+
+
+class LintIn(BaseModel):
+    source: Optional[str] = None      # pasted Pine code (no TradingView call), or
+    id: Optional[str] = None          # one of the user's scripts: its source is read from TradingView
+    version: Optional[str] = None
+
+
+@app.post("/api/pine/lint")
+def pine_lint(body: LintIn):
+    """Static repaint / realism check of a Pine source (server/pinelint.py): what replaying history cannot see."""
+    if body.source is not None:
+        if len(body.source) > 500_000:
+            raise HTTPException(413, "source too large")
+        return pinelint.lint(body.source)
+    if not body.id:
+        raise HTTPException(400, "source or id required")
+    _tv_session()
+    src = pine.script_source(body.id, body.version, *session_cookies())
+    if not src:
+        raise HTTPException(404, "TradingView does not share the source of this script (invite-only or protected)")
+    return pinelint.lint(src)
 
 
 class ClassifyIn(BaseModel):

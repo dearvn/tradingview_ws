@@ -127,13 +127,24 @@ const vi: Record<string, string> = {
     "Label, line và box mà script vẽ cũng được so: label xuất hiện hoặc biến mất trên nến đã đóng là tín hiệu bị repaint.",
   "Watch": "Theo dõi",
   "{n} bars": "{n} nến",
-  "Keeps running when this window is closed. Comparisons with history every 5 bars.": "Vẫn chạy khi đóng cửa sổ này. So sánh với lịch sử mỗi 5 nến.",
+  "Keeps running when this window is closed and after a restart. Long checks (over 15 min) tell Telegram / Discord when they finish.":
+    "Vẫn chạy khi đóng cửa sổ này và sau khi khởi động lại. Kiểm tra dài (trên 15 phút) sẽ báo qua Telegram / Discord khi xong.",
   "Start check": "Bắt đầu kiểm tra",
   "Waiting for the first comparison…": "Đang chờ lần so sánh đầu tiên…",
   "No repainting seen": "Không thấy repaint",
   "Signals flicker inside the bar": "Tín hiệu chập chờn trong nến",
   "Repaints": "Có repaint",
   "Signals repaint": "Tín hiệu repaint",
+  "This indicator repaints": "Chỉ báo này repaint",
+  "Its repaint check ({n} bars) found buy / sell signals that changed after the bar closed: {list}.":
+    "Kiểm tra repaint ({n} nến) thấy tín hiệu mua / bán thay đổi sau khi nến đóng: {list}.",
+  "Its repaint check ({n} bars) found that {list}, used by this alert, changed after the bar closed.":
+    "Kiểm tra repaint ({n} nến) thấy {list}, mà alert này dùng, thay đổi sau khi nến đóng.",
+  "Trade signals from it would not match its backtest. Use notify only, or confirm below.":
+    "Lệnh gửi theo nó sẽ không khớp với backtest. Hãy để chỉ thông báo, hoặc xác nhận bên dưới.",
+  "Send trade signals anyway: I accept that this indicator repaints": "Vẫn gửi lệnh: tôi chấp nhận chỉ báo này repaint",
+  "Not checked for repainting yet: run ⟲ Repaint check on this indicator before you trade its signals.":
+    "Chưa kiểm tra repaint: hãy chạy ⟲ Kiểm tra repaint cho chỉ báo này trước khi giao dịch theo tín hiệu của nó.",
   "Signals hold · some lines repaint": "Tín hiệu giữ nguyên · một số đường repaint",
   "Buy / sell signals shown at the bar close are different in history. A backtest of these signals shows trades you could not have taken live.":
     "Tín hiệu mua / bán lúc nến đóng khác với trong lịch sử. Backtest theo các tín hiệu này sẽ có những lệnh bạn không thể vào khi chạy thật.",

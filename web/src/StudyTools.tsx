@@ -64,7 +64,20 @@ export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onCl
   const [action, setAction] = useState<SignalAction>("none");
   const [risk, setRisk] = useState<Risk>(EMPTY_RISK);
   const [busy, setBusy] = useState(false);
+  const [allowRepaint, setAllowRepaint] = useState(false);
   const name = spec.title || study.name;
+
+  // the newest repaint check of exactly this indicator: does it refuse trade signals? (the server checks again)
+  const [checks, setChecks] = useState<RepaintCheck[]>([]);
+  useEffect(() => { api.repaintChecks().then(setChecks).catch(() => {}); }, []);
+  const check = useMemo(() => checks.filter((c) => sameStudy(c, symbol, interval, study) && c.verdict !== "pending")
+    .sort((a, b) => b.started - a.started)[0], [checks, symbol, interval, study]);
+  const sends = action !== "none";
+  const usedCols = [plot?.col, risk.sl_mode === "plot" ? risk.sl : undefined, risk.tp_mode === "plot" ? risk.tp : undefined]
+    .filter((c): c is number => c != null);
+  const repaintHit = !check ? [] : check.verdict === "repaints" ? check.plots.filter((p) => p.signal && p.changed && !p.hidden)
+    : check.verdict === "values" ? check.plots.filter((p) => usedCols.includes(p.col) && p.changed && !p.hidden) : [];
+  const blocked = sends && repaintHit.length > 0;
 
   const submit = async () => {
     if (!plot) return;
@@ -80,7 +93,8 @@ export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onCl
     }
     setBusy(true);
     const a = await onCreate({ symbol, kind: "study", interval, study: { id: study.id, version: study.version, inputs: study.inputs },
-      name, cond, repeat, note, action, risk: action === "buy" || action === "sell" ? risk : undefined });
+      name, cond, repeat, note, action, risk: action === "buy" || action === "sell" ? risk : undefined,
+      allow_repaint: blocked && allowRepaint });
     setBusy(false);
     if (a) onClose();
   };
@@ -133,13 +147,25 @@ export function StudyAlertDialog({ symbol, interval, study, spec, onCreate, onCl
             <RiskEditor value={risk} onChange={setRisk} plots={lines.map((p) => ({ col: p.col, title: plotLabel(p, spec.plots) }))} />
           </label>}
           {action !== "none" && <p className="muted small">{t("Also sent to your webhook as a {a} signal (Settings → Signal out). Your own EA / strategy decides whether to trade.", { a: t(ACTION_LABEL[action]) })}</p>}
+          {blocked && <div className="pane-banner bad tvlib-error">
+            <b>⛔ {t("This indicator repaints")}</b>{" "}
+            {check!.verdict === "repaints"
+              ? t("Its repaint check ({n} bars) found buy / sell signals that changed after the bar closed: {list}.", { n: check!.bars, list: repaintHit.map((p) => p.title).join(", ") })
+              : t("Its repaint check ({n} bars) found that {list}, used by this alert, changed after the bar closed.", { n: check!.bars, list: repaintHit.map((p) => p.title).join(", ") })}
+            {" "}{t("Trade signals from it would not match its backtest. Use notify only, or confirm below.")}
+            <label className="check" style={{ marginTop: 6 }}>
+              <input type="checkbox" checked={allowRepaint} onChange={() => setAllowRepaint(!allowRepaint)} />
+              {t("Send trade signals anyway: I accept that this indicator repaints")}
+            </label>
+          </div>}
+          {sends && !check && <p className="muted small">{t("Not checked for repainting yet: run ⟲ Repaint check on this indicator before you trade its signals.")}</p>}
           <p className="muted small">
             {t("Checked on the server at every closed {iv} bar, also when this window is closed. A signal that appears and disappears inside a bar does not fire.",
               { iv: ivLabel(interval) })}
           </p>
           <div className="actions">
             <button className="chip" onClick={onClose}>{t("Cancel")}</button>
-            <button className="chip on" disabled={busy || !plot} onClick={submit}>{busy && <span className="spinner" />}{t("Create alert")}</button>
+            <button className="chip on" disabled={busy || !plot || (blocked && !allowRepaint)} onClick={submit}>{busy && <span className="spinner" />}{t("Create alert")}</button>
           </div>
         </>}
       </div>
@@ -226,11 +252,11 @@ export function RepaintDialog({ symbol, interval, study, name, onClose }: {
           <div className="field-row">
             <span>{t("Watch")}</span>
             <select value={bars} onChange={(e) => setBars(+e.target.value)}>
-              {[10, 20, 50, 100].map((n) => <option key={n} value={n}>{t("{n} bars", { n })}</option>)}
+              {[10, 20, 50, 100, 400, 1000].map((n) => <option key={n} value={n}>{t("{n} bars", { n })}</option>)}
             </select>
             {mins != null && <span className="muted small">≈ {fmtDuration(bars * mins)}</span>}
           </div>
-          <p className="muted small">{t("Keeps running when this window is closed. Comparisons with history every 5 bars.")}</p>
+          <p className="muted small">{t("Keeps running when this window is closed and after a restart. Long checks (over 15 min) tell Telegram / Discord when they finish.")}</p>
           <div className="actions"><button className="chip on" onClick={start}>{t("Start check")}</button></div>
         </>}
 

@@ -72,7 +72,13 @@ drawing_store = JsonStore(os.path.join(DATA, "drawings.json"), {})
 iv_history = IVHistory()
 monitor = Monitor(JsonStore(os.path.join(DATA, "lab.json"), {}), sigstats.fetch_bars, canary_mod.run,
                   lambda: signal_bus.log.list(2000), send_external, broadcast)
-repaint_checks = RepaintChecks(broadcast)
+repaint_checks = RepaintChecks(broadcast, os.path.join(DATA, "repaint_checks.json"), send_external)
+alert_engine.repaint_gate = repaint_checks.gate  # no trade signals from an indicator that repaints
+
+
+def save_state():
+    """Called by server/__main__.py when the server stops: the periodic saves run every few seconds."""
+    repaint_checks._save_quietly()
 pit_store = pit_mod.PitStore(os.path.join(DATA, "pit.db"))
 pro = pro_mod.Pro(SECRETS, on_change=lambda st: broadcast({"type": "pro", "status": st}))
 STARTED = time.time()
@@ -125,6 +131,7 @@ async def _startup():
     iv_history.start()
     monitor.start()
     pro.start()
+    await asyncio.to_thread(repaint_checks.load)  # running checks resume recording
 
 
 # ------------------------------------------------------------------ websocket
@@ -477,7 +484,7 @@ def repaint_start(body: RepaintIn):
         if not re.fullmatch(r"\d{1,4}[SHDWM]?|[DWM]|1[DWM]", body.interval):
             raise ValueError("bad interval")
         return repaint_checks.start(body.symbol.upper(), body.interval, study, body.name[:120],
-                                    max(3, min(int(body.bars), 200)))
+                                    max(3, min(int(body.bars), 1000)))
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -709,6 +716,7 @@ class AlertIn(BaseModel):
     risk: Optional[dict[str, Any]] = None
     family: Optional[str] = None
     params: Optional[dict[str, Any]] = None
+    allow_repaint: bool = False  # send trade signals even though the indicator's repaint check failed
 
 
 class AlertPatch(BaseModel):
@@ -723,6 +731,7 @@ class AlertPatch(BaseModel):
     action: Optional[str] = None
     expires_s: Optional[int] = None
     risk: Optional[dict[str, Any]] = None
+    allow_repaint: Optional[bool] = None
 
 
 @app.get("/api/alerts")

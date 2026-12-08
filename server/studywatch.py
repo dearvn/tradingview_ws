@@ -15,7 +15,10 @@ TradingView computes for the same bars from history (a fresh connection). A scri
 different values or signals in history than it did live.
 """
 
+import atexit
+import json
 import logging
+import os
 import re
 import threading
 import time
@@ -25,6 +28,7 @@ from tradingview_ws import TradingViewWs, pine
 
 from .core import get_user, session_cookies, session_listeners
 from .hubs import study_hash
+from .signals import interval_seconds
 
 log = logging.getLogger("studywatch")
 
@@ -407,25 +411,62 @@ def fetch_history(symbol, interval, study, candles=300, timeout=60, settle=3.0, 
 
 
 # ------------------------------------------------------------------ repaint check
-COMPARE_EVERY = 5  # closed bars between history comparisons
+COMPARE_EVERY = 5  # closed bars between history comparisons (short checks)
+NOTIFY_AFTER = 15 * 60  # tell Telegram / Discord when a check that ran longer than this finishes
+
+
+def compare_every(target):
+    """Bars between history comparisons: every 5 on short checks, about 20 comparisons on long ones."""
+    return max(COMPARE_EVERY, target // 20)
 
 
 class RepaintCheck:
-    def __init__(self, manager, symbol, interval, study, name, bars):
+    def __init__(self, manager, symbol, interval, study, name, bars, saved=None):
         self.id = uuid.uuid4().hex[:10]
         self.manager = manager
         self.symbol, self.interval, self.study, self.name = symbol, interval, study, name
         self.target = bars
         self.started = time.time()
+        self.finished_at = None
         self.state = "running"  # running | done | error | stopped
         self.error = None
         self.snapshots = {}
         self.drawings = {}  # time -> draw_items anchored at that bar at its close
+        self.seg_of = {}  # time -> first bar of the watcher series that recorded it (a restart starts a new one)
         self.flicker = {}  # col -> count
-        self.result = None  # last comparison: {"at", "plots", "source"}
+        self.result = None  # last comparison: {"at", "plots"}
+        self.spec = None
         self.comparing = False
         self._lock = threading.Lock()
-        self.watcher = acquire(symbol, interval, study, self._on_event)
+        self.watcher = None
+        if saved:
+            self._restore(saved)
+        if self.state == "running":
+            self.watcher = acquire(symbol, interval, study, self._on_event)
+
+    # -------- persistence (RepaintChecks saves every check to one JSON file)
+    def to_state(self):
+        with self._lock:
+            running = self.state == "running"
+            return {"id": self.id, "symbol": self.symbol, "interval": self.interval, "study": self.study,
+                    "name": self.name, "target": self.target, "started": self.started, "finished_at": self.finished_at,
+                    "state": self.state, "error": self.error, "flicker": {str(k): v for k, v in self.flicker.items()},
+                    "result": self.result, "spec": self.spec or (self.watcher.spec if self.watcher else None),
+                    "bars": len(self.snapshots),
+                    # the recordings are only needed while the check runs; a finished one keeps its result
+                    "snapshots": {str(t): r for t, r in self.snapshots.items()} if running else {},
+                    "drawings": {str(t): d for t, d in self.drawings.items()} if running else {},
+                    "seg_of": {str(t): f for t, f in self.seg_of.items()} if running else {}}
+
+    def _restore(self, st):
+        self.id, self.started = st["id"], st.get("started") or time.time()
+        self.finished_at, self.state, self.error = st.get("finished_at"), st.get("state", "error"), st.get("error")
+        self.flicker = {int(k): v for k, v in (st.get("flicker") or {}).items()}
+        self.result, self.spec = st.get("result"), st.get("spec")
+        self.snapshots = {int(t): r for t, r in (st.get("snapshots") or {}).items()}
+        self.drawings = {int(t): d for t, d in (st.get("drawings") or {}).items()}
+        self.seg_of = {int(t): f for t, f in (st.get("seg_of") or {}).items()}
+        self._saved_bars = st.get("bars", len(self.snapshots))
 
     def _on_event(self, ev):
         if self.state != "running":
@@ -433,14 +474,17 @@ class RepaintCheck:
         if "error" in ev:
             self._finish("error", ev["error"])
             return
+        datas = getattr(self.watcher.tv, "datas", None) or []
+        first = int(datas[0]["datetime"]) if datas else None
         with self._lock:
             self.snapshots[ev["time"]] = ev["row"]
             self.drawings[ev["time"]] = ev.get("drawings") or []
+            self.seg_of[ev["time"]] = first
             for c in ev["flicker"]:
                 self.flicker[c] = self.flicker.get(c, 0) + 1
             n = len(self.snapshots)
         done = n >= self.target
-        if done or n % COMPARE_EVERY == 0:
+        if done or n % compare_every(self.target) == 0:
             self.compare(final=done)
         self.manager.changed(self)
 
@@ -453,16 +497,16 @@ class RepaintCheck:
         def job():
             try:
                 self.error = None
-                rows, hist_draw = self._history()
                 with self._lock:
-                    snaps, draws = dict(self.snapshots), dict(self.drawings)
+                    snaps, draws, seg_of = dict(self.snapshots), dict(self.drawings), dict(self.seg_of)
+                rows, hist = self._history_by_segment(seg_of)
                 if not any(t in rows for t in snaps):
                     raise RuntimeError("TradingView sent no history for this script, nothing to compare")
                 recorded = [it for t, items in draws.items() if t in rows for it in items]
                 live = drawings_by_bar(recorded, skip=moved_drawings(recorded, self.watcher.drawings_now()))
                 live = {t: live.get(t, {}) for t in draws if t in rows}  # bars with no drawings count as checked
                 self.result = {"at": time.time(), "plots": diff_rows(snaps, rows, self.watcher.spec)
-                               + diff_drawings(live, drawings_by_bar(hist_draw))}
+                               + diff_drawings(live, hist)}
             except Exception as e:
                 log.warning("repaint compare %s failed: %s", self.id, e)
                 self.error = f"history comparison failed: {e}"
@@ -475,39 +519,64 @@ class RepaintCheck:
 
         threading.Thread(target=job, daemon=True, name=f"repaint:{self.id}").start()
 
-    def _history(self):
-        """Study rows + drawings from history over the same bars the watcher computed on.
+    def _history_by_segment(self, seg_of):
+        """History to compare each recorded bar with: rows {time: row} and drawings_by_bar.
+
+        Bars recorded before a restart came from a watcher series that started earlier; recursive plots depend on that
+        first bar, so each such segment is compared with history fetched from its own first bar."""
+        wdatas = list(getattr(self.watcher.tv, "datas", None) or [])
+        cur_first = int(wdatas[0]["datetime"]) if wdatas else None
+        rows, draws = self._history(cur_first, max(len(wdatas), 50))
+        hist = drawings_by_bar(draws)
+        older = sorted({f for f in seg_of.values() if f is not None and f != cur_first})
+        for first in older:
+            iv = interval_seconds(self.interval) or 60
+            guess = len(wdatas) + max(0, ((cur_first or first) - first) // iv)  # session gaps make it an overestimate
+            seg_rows, seg_draws = self._history(first, guess)
+            seg_hist = drawings_by_bar(seg_draws)
+            for t, f in seg_of.items():
+                if f == first:
+                    if t in seg_rows:
+                        rows[t] = seg_rows[t]
+                    hist[t] = seg_hist.get(t, {})
+        return rows, hist
+
+    def _history(self, first, n):
+        """Study rows + draw_items from history whose series starts at bar ``first`` (asks ``n`` bars, then adjusts).
 
         Recursive / cumulative plots (EMA, running sums) depend on the first bar of the series: history fetched from
-        a later first bar differs slightly everywhere, which is not a repaint. So ask for as many bars as the watcher
-        holds now (it started N bars back and appended the new ones) and check the first bar matches."""
-        wdatas = list(getattr(self.watcher.tv, "datas", None) or [])
-        first = int(wdatas[0]["datetime"]) if wdatas else None
-        n = max(len(wdatas), 50)
-        for _ in range(3):
+        a later first bar differs slightly everywhere, which is not a repaint."""
+        n = max(int(n), 50)
+        got = None
+        for _ in range(4):
             rows, bars, _, draws = fetch_history(self.symbol, self.interval, self.study, candles=n, graphics=True)
             got = int(bars[0]["datetime"]) if bars else None
             if first is None or got is None or got == first:
                 return rows, draws
-            if got > first:  # bars closed meanwhile: ask for the watcher's bars before ``got`` too
-                n += sum(1 for b in wdatas if int(b["datetime"]) < got) or 1
-            else:  # started earlier than the watcher: ask for fewer
+            if got > first:  # too few bars: ask for the ones between ``first`` and ``got`` too
+                iv = interval_seconds(self.interval) or 60
+                n += max(1, (got - first) // iv)
+            else:  # started earlier: ask for fewer
                 n -= sum(1 for b in bars if int(b["datetime"]) < first) or 1
-        log.warning("repaint %s: history starts at %s, the watcher at %s", self.id, got, first)
+        log.warning("repaint %s: history starts at %s, the recording at %s", self.id, got, first)
         return rows, draws
 
     def _finish(self, state, error=None):
         if self.state != "running":
             return
         self.state, self.error = state, error or self.error
-        release(self.watcher, self._on_event)
+        self.finished_at = time.time()
+        if self.watcher:
+            self.spec = self.watcher.spec
+            release(self.watcher, self._on_event)
         self.manager.changed(self)
+        self.manager.finished(self)
 
     def stop(self):
         self._finish("stopped")
 
     def info(self):
-        spec = self.watcher.spec or {}
+        spec = (self.watcher.spec if self.watcher else None) or self.spec or {}
         titles = {p["col"]: p.get("title") for p in spec.get("plots", [])}
         # drawings (col < 0) are signals; a plot of kind "line" is a value, not a drawn line
         plots = [{**p, "signal": p["kind"] in SIGNAL_KINDS or p["col"] < 0} for p in (self.result or {}).get("plots") or []]
@@ -527,7 +596,8 @@ class RepaintCheck:
             verdict = "clean"
         return {"id": self.id, "symbol": self.symbol, "interval": self.interval, "name": self.name,
                 "study": self.study, "state": self.state, "error": self.error, "started": self.started,
-                "bars": len(self.snapshots), "target": self.target, "watcher": self.watcher.status,
+                "bars": len(self.snapshots) or getattr(self, "_saved_bars", 0), "target": self.target,
+                "watcher": self.watcher.status if self.watcher else "closed", "finished_at": self.finished_at,
                 "comparing": self.comparing, "verdict": verdict,
                 "signals_changed": sig_changed, "values_changed": val_changed,
                 "changed_cols": sorted(p["col"] for p in visible if p["changed"]),
@@ -537,10 +607,61 @@ class RepaintCheck:
 
 class RepaintChecks:
     MAX = 10
+    KEEP = 20  # finished checks kept
 
-    def __init__(self, broadcast):
+    def __init__(self, broadcast, path=None, notify=None):
         self.broadcast = broadcast
+        self.notify = notify
+        self.path = path
         self.checks = {}
+        self._dirty = False
+        self._save_lock = threading.Lock()
+
+    def load(self):
+        """Read saved checks; running ones resume recording (call when the TradingView session is available)."""
+        if not self.path:
+            return
+        # the periodic save runs every 5 s: on a normal exit keep the last bars a running check recorded
+        atexit.register(self._save_quietly)
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                saved = json.load(f)
+        except (FileNotFoundError, ValueError):
+            saved = []
+        for st in saved:
+            try:
+                c = RepaintCheck(self, st["symbol"], st["interval"], st["study"], st.get("name", ""),
+                                 int(st["target"]), saved=st)
+                self.checks[c.id] = c
+                if c.state == "running":
+                    log.info("repaint check %s resumed (%d bars recorded)", c.id, len(c.snapshots))
+            except Exception as e:
+                log.warning("could not restore repaint check %s: %s", st.get("id"), e)
+        threading.Thread(target=self._saver, daemon=True, name="repaint-save").start()
+
+    def _saver(self):
+        while True:
+            time.sleep(5)
+            if self._dirty:
+                self.save()
+
+    def _save_quietly(self):
+        try:
+            self.save()
+        except Exception:
+            log.exception("saving repaint checks failed")
+
+    def save(self):
+        if not self.path:
+            return
+        with self._save_lock:
+            self._dirty = False
+            data = [c.to_state() for c in sorted(self.checks.values(), key=lambda x: x.started)]
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, separators=(",", ":"))
+            os.replace(tmp, self.path)
 
     def start(self, symbol, interval, study, name, bars):
         running = [c for c in self.checks.values() if c.state == "running"]
@@ -550,7 +671,7 @@ class RepaintChecks:
         self.checks[c.id] = c
         # keep the list short: drop the oldest finished checks
         finished = sorted((x for x in self.checks.values() if x.state != "running"), key=lambda x: x.started)
-        for x in finished[:-20]:
+        for x in finished[:-self.KEEP]:
             self.checks.pop(x.id, None)
         self.changed(c)
         return c.info()
@@ -565,6 +686,49 @@ class RepaintChecks:
         c = self.checks.pop(cid, None)
         if c:
             c.stop()
+        self._dirty = True
+
+    def gate(self, symbol, interval, study, cols=()):
+        """Why trade signals from this indicator should not be sent, or None.
+
+        The newest repaint check (with a result) of exactly this indicator on this chart decides: buy / sell signals
+        that changed after the bar closed block it; lines that changed block it only when ``cols`` (the plots the
+        alert fires on or takes its stop / target from) include one of them. No check: not blocked."""
+        h = study_hash(study)
+        same = [c for c in self.checks.values() if c.symbol == symbol and c.interval == interval
+                and study_hash(c.study) == h and c.result is not None]
+        if not same:
+            return None
+        i = max(same, key=lambda c: c.started).info()
+        where = f'the repaint check of "{i["name"]}" ({i["bars"]} bars)'
+        if i["verdict"] == "repaints":
+            return f"{where} found {i['signals_changed']} buy / sell signal change(s) after the bar closed"
+        if i["verdict"] == "values":
+            hit = [p for p in i["plots"] if p["col"] in set(cols) and p["changed"] and not p["hidden"]]
+            if hit:
+                names = ", ".join(p["title"] or str(p["col"]) for p in hit)
+                return f"{where} found that {names}, used by this alert, changed after the bar closed"
+        return None
 
     def changed(self, c):
+        self._dirty = True
         self.broadcast({"type": "repaint", "check": c.info()})
+
+    def finished(self, c):
+        """Save now; tell Telegram / Discord about a long check (the user is probably not watching)."""
+        try:
+            self.save()
+        except Exception:
+            log.exception("saving repaint checks failed")
+        if not self.notify or c.state == "stopped" or (c.finished_at or 0) - c.started < NOTIFY_AFTER:
+            return
+        i = c.info()
+        label = {"clean": "no repainting seen", "values": "signals hold, some lines repaint",
+                 "repaints": "SIGNALS REPAINT", "intrabar": "signals flicker inside the bar"}.get(i["verdict"], i["verdict"])
+        text = f"Repaint check finished: {c.name} on {c.symbol} {c.interval} - {i['bars']} bars: {label}"
+        if c.state == "error":
+            text = f"Repaint check stopped with an error: {c.name} on {c.symbol} {c.interval} - {c.error}"
+        try:
+            self.notify(text)
+        except Exception:
+            log.exception("repaint notify failed")

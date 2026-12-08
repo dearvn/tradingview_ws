@@ -120,6 +120,20 @@ def _study_cond(c):
     return out
 
 
+class RepaintBlocked(ValueError):
+    """Trade signals refused: the indicator's repaint check found the plots this alert uses change after the close."""
+
+
+def alert_cols(a):
+    """Plot columns a study alert depends on: the one it fires on and those its stop / target come from."""
+    cols = {int(a["cond"]["col"])} if a.get("cond") else set()
+    r = a.get("risk") or {}
+    for side in ("sl", "tp"):
+        if r.get(side + "_mode") == "plot" and r.get(side) is not None:
+            cols.add(int(r[side]))
+    return sorted(cols)
+
+
 def _risk(d, kind):
     r = sig_mod.clean_risk(d)
     if r and kind != "study" and "plot" in (r["sl_mode"], r["tp_mode"]):
@@ -182,6 +196,8 @@ class AlertEngine:
         self.get_user = get_user
         self.broadcast = broadcast  # callable(dict), thread-safe
         self.signals = signals      # signals.SignalBus or None
+        # (symbol, interval, study, cols) -> reason or None: refuses trade signals from a repainting indicator
+        self.repaint_gate = None
         self.lock = threading.RLock()
         self.last_price = {}
         self.quote_watchers = {}  # symbol -> TradingViewWs
@@ -202,6 +218,17 @@ class AlertEngine:
     def list(self, symbol=None):
         with self.lock:
             return [dict(a) for a in self.alerts if not symbol or a["symbol"] == symbol]
+
+    def repaint_block(self, a):
+        """Why this alert's trade signals must not be sent (its indicator repaints), or None."""
+        if a.get("kind") != "study" or a.get("action", "none") == "none" or a.get("allow_repaint") \
+                or not self.repaint_gate:
+            return None
+        try:
+            return self.repaint_gate(a["symbol"], a["interval"], a["study"], alert_cols(a))
+        except Exception:
+            log.exception("repaint gate failed")
+            return None
 
     def create(self, symbol, kind="price", **f):
         if kind not in KINDS:
@@ -232,7 +259,12 @@ class AlertEngine:
                      action="auto" if f.get("action") not in (None, "none") else "none", risk=None)
         elif kind == "study":
             a.update(op="signal", interval=str(f.get("interval") or "5"), study=f["study"],
-                     name=str(f.get("name") or "")[:120], cond=_study_cond(f.get("cond")), price=0.0)
+                     name=str(f.get("name") or "")[:120], cond=_study_cond(f.get("cond")), price=0.0,
+                     allow_repaint=bool(f.get("allow_repaint")))
+            why = self.repaint_block(a)
+            if why:
+                raise RepaintBlocked(f"{why}. Trade signals from it would not match its backtest; "
+                                     "use notify only, or confirm you want to send them anyway")
         else:
             a.update(op="cross", interval=str(f.get("interval") or "5"), fast=int(f.get("fast") or 20),
                      slow=int(f.get("slow") or 50), direction=f.get("direction") or "any", price=0.0)
@@ -248,9 +280,21 @@ class AlertEngine:
             a = next((x for x in self.alerts if x["id"] == alert_id), None)
             if not a:
                 raise KeyError(alert_id)
-            if fields.get("action") is not None:
-                a["action"] = (("none" if fields["action"] == "none" else "auto") if a["kind"] == "strategy"
-                               else sig_mod.valid_action(fields["action"]))
+            if fields.get("action") is not None or fields.get("allow_repaint") is not None:
+                nxt = dict(a)
+                if fields.get("action") is not None:
+                    nxt["action"] = (("none" if fields["action"] == "none" else "auto") if a["kind"] == "strategy"
+                                     else sig_mod.valid_action(fields["action"]))
+                if fields.get("allow_repaint") is not None and a["kind"] == "study":
+                    nxt["allow_repaint"] = bool(fields["allow_repaint"])
+                if fields.get("risk") is not None:
+                    nxt["risk"] = _risk(fields["risk"], a["kind"])
+                why = self.repaint_block(nxt)
+                if why:
+                    raise RepaintBlocked(f"{why}. Keep it notify only, or confirm you want to send signals anyway")
+                a["action"] = nxt["action"]
+                if "allow_repaint" in nxt:
+                    a["allow_repaint"] = nxt["allow_repaint"]
             if fields.get("expires_s") is not None:
                 a["expires_s"] = sig_mod.clamp_expires(fields["expires_s"])
             if fields.get("risk") is not None:   # {} clears it
@@ -493,7 +537,10 @@ class AlertEngine:
         if a["note"]:
             text += f"\n{a['note']}"
         action = a.get("action", "none")
-        if self.signals and action != "none":
+        why = self.repaint_block(a) if self.signals and action != "none" else None
+        if why:  # a repaint check finished after the alert was made: notify, do not trade
+            text += f"\n⛔ {action.replace('_', ' ').upper()} signal not sent: {why}"
+        elif self.signals and action != "none":
             try:
                 status, reason = self.signals.emit(a, price, ctx, describe(a))
                 label = action.replace("_", " ").upper()

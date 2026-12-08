@@ -101,8 +101,12 @@ export function useAlerts() {
   }, [toast]);
 
   const update = useCallback(async (id: string, patch: Parameters<typeof api.updateAlert>[1]) => {
-    setAlerts((all) => all.map((a) => (a.id === id ? { ...a, ...patch } : a)));
-    try { await api.updateAlert(id, patch); } catch (e) { toast({ text: t("Error: {e}", { e: String(e) }), kind: "error" }); }
+    let before: Alert | undefined;
+    setAlerts((all) => all.map((a) => { if (a.id !== id) return a; before = a; return { ...a, ...patch }; }));
+    try { await api.updateAlert(id, patch); } catch (e) {
+      if (before) { const b = before; setAlerts((all) => all.map((a) => (a.id === id ? b : a))); }  // refused: undo
+      toast({ text: t("Error: {e}", { e: String((e as Error).message ?? e) }), kind: "error" });
+    }
   }, [toast]);
 
   const remove = useCallback(async (id: string) => {

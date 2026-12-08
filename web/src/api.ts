@@ -30,6 +30,8 @@ export type Alert = {
   study?: { id: string; version: string; inputs: Record<string, unknown> }; cond?: StudyCond; name?: string;
   /** kind "strategy" (server/lab.py): its rule set and the position it believes it holds */
   family?: string; params?: Record<string, number | null>; position?: "long" | "short" | "flat";
+  /** kind "study": send trade signals although the indicator's repaint check failed (the user confirmed it) */
+  allow_repaint?: boolean;
 };
 export type SlMode = "none" | "points" | "pct" | "plot";
 export type TpMode = "none" | "points" | "pct" | "r" | "plot";
@@ -282,7 +284,7 @@ export const api = {
       `/api/options/em?symbol=${encodeURIComponent(symbol)}&price=${price}`),
   alerts: (symbol = "") => getJson<Alert[]>(`/api/alerts?symbol=${encodeURIComponent(symbol)}`),
   createAlert: (a: AlertCreate) => send<Alert>("POST", "/api/alerts", a),
-  updateAlert: (id: string, patch: Partial<Pick<Alert, "price" | "price2" | "op" | "note" | "repeat" | "active" | "line" | "direction" | "action" | "expires_s">> & { risk?: Risk }) =>
+  updateAlert: (id: string, patch: Partial<Pick<Alert, "price" | "price2" | "op" | "note" | "repeat" | "active" | "line" | "direction" | "action" | "expires_s" | "allow_repaint">> & { risk?: Risk }) =>
     send<Alert>("PATCH", `/api/alerts/${id}`, patch),
   deleteAlert: (id: string) => send<{ ok: boolean }>("DELETE", `/api/alerts/${id}`),
   auth: () => getJson<{ required: boolean; ok: boolean }>("/api/auth"),

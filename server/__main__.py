@@ -142,7 +142,7 @@ def serve(open_browser, desktop=False):
 
     if ROOT not in sys.path:
         sys.path.insert(0, ROOT)
-    from server.app import app  # import the object (not a string) so frozen builds work
+    from server.app import app, save_state  # import the object (not a string) so frozen builds work
     config = uvicorn.Config(app, log_level="info", access_log=False)
     server = uvicorn.Server(config)
     if desktop:  # no terminal: keep a rotating log in <data dir>/logs
@@ -158,6 +158,7 @@ def serve(open_browser, desktop=False):
 
     async def shutdown(sockets=None):  # uvicorn re-raises SIGTERM after this, so atexit alone is not enough
         await orig_shutdown(sockets)
+        save_state()
         cleanup()
     server.shutdown = shutdown
     orig = server.startup

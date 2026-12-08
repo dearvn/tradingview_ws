@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 
 import pytest
 
@@ -200,7 +201,8 @@ def test_line_plots_are_values_not_drawings():
     c.result = {"at": 1, "plots": [{"col": 3, "title": "basis", "kind": "line", "hidden": False,
                                     "checked": 5, "changed": 5, "examples": []}]}
     c.flicker, c.snapshots = {}, {}
-    for k in ("id", "symbol", "interval", "name", "study", "state", "error", "started", "target", "comparing"):
+    for k in ("id", "symbol", "interval", "name", "study", "state", "error", "started", "target", "comparing",
+              "spec", "finished_at"):
         setattr(c, k, None)
     info = c.info()
     assert info["values_changed"] == 5 and info["signals_changed"] == 0
@@ -232,7 +234,8 @@ def test_repaint_verdict_counts_drawings():
     c.result = {"at": 1, "plots": [{"col": -1, "title": "Labels", "kind": "label", "hidden": False,
                                     "checked": 5, "changed": 1, "examples": []}]}
     c.flicker, c.snapshots = {}, {}
-    for k in ("id", "symbol", "interval", "name", "study", "state", "error", "started", "target", "comparing"):
+    for k in ("id", "symbol", "interval", "name", "study", "state", "error", "started", "target", "comparing",
+              "spec", "finished_at"):
         setattr(c, k, None)
     info = c.info()
     assert info["verdict"] == "repaints" and info["signals_changed"] == 1
@@ -250,8 +253,7 @@ def test_repaint_history_starts_at_watcher_first_bar(monkeypatch):
         bars = [{"datetime": t} for t in range(22 - candles, 22)]  # two new bars since: ends at 21
         return {b["datetime"]: [b["datetime"]] for b in bars}, bars, {}, []
     monkeypatch.setattr(sw, "fetch_history", fake)
-    c.watcher.tv.datas  # noqa
-    rows, _ = c._history()
+    rows, _ = c._history_by_segment({})
     assert min(rows) == 10 and asked == [50, 12]
 
 
@@ -261,3 +263,151 @@ def test_last_bar_only_labels_are_markers():
             3: {"label": ["BUY|lup"]}}                # a BUY gone from history: repaint
     lb = sw.diff_drawings(live, hist)[0]
     assert lb["changed"] == 1 and lb["examples"] == [[3, "BUY", None]]
+
+
+
+class _Mgr:
+    def __init__(self):
+        self.sent, self.saved = [], 0
+
+    def changed(self, c):
+        pass
+
+    def finished(self, c):
+        sw.RepaintChecks.finished(self, c)
+
+    def save(self):
+        self.saved += 1
+
+
+def _check(monkeypatch, target=5):
+    w = type("W", (), {"spec": {"plots": [{"col": 1, "title": "Buy", "kind": "shape"}]}, "status": "connected",
+                       "tv": type("T", (), {"datas": [{"datetime": 600}]})()})()
+    monkeypatch.setattr(sw, "acquire", lambda *a: w)
+    monkeypatch.setattr(sw, "release", lambda *a: None)
+    mgr = _Mgr()
+    mgr.notify = mgr.sent.append
+    return sw.RepaintCheck(mgr, "CME_MINI:ES1!", "1", {"id": "USER;x"}, "My ind", target), mgr
+
+
+def test_running_check_survives_a_restart(monkeypatch):
+    c, _ = _check(monkeypatch)
+    c.compare = lambda final=False: None
+    for t in (660, 720):
+        c._on_event({"time": t, "row": [t, 1], "flicker": [], "drawings": []})
+    st = json.loads(json.dumps(c.to_state()))  # through the file format
+    assert st["bars"] == 2 and st["seg_of"] == {"660": 600, "720": 600}
+    c2, _ = _check(monkeypatch)
+    c2.__init__(c2.manager, st["symbol"], st["interval"], st["study"], st["name"], st["target"], saved=st)
+    assert c2.id == c.id and c2.state == "running" and c2.snapshots == {660: [660, 1], 720: [720, 1]}
+    assert c2.seg_of == {660: 600, 720: 600} and c2.watcher is not None
+
+
+def test_finished_check_keeps_its_result_without_recordings(monkeypatch):
+    c, mgr = _check(monkeypatch)
+    c.result = {"at": 1, "plots": [{"col": 1, "title": "Buy", "kind": "shape", "hidden": False,
+                                    "checked": 5, "changed": 2, "examples": []}]}
+    c.snapshots = {t: [t] for t in range(5)}
+    c._finish("done")
+    st = json.loads(json.dumps(c.to_state()))
+    assert st["snapshots"] == {} and st["bars"] == 5 and st["spec"]["plots"][0]["title"] == "Buy"
+    c2 = sw.RepaintCheck(mgr, st["symbol"], st["interval"], st["study"], st["name"], st["target"], saved=st)
+    i = c2.info()
+    assert c2.watcher is None and i["watcher"] == "closed" and i["bars"] == 5 and i["verdict"] == "repaints"
+    assert mgr.saved == 1 and mgr.sent == []  # short check: no notification
+
+
+def test_long_check_notifies_when_done(monkeypatch):
+    c, mgr = _check(monkeypatch)
+    c.started -= 3600
+    c.result = {"at": 1, "plots": []}
+    c._finish("done")
+    assert len(mgr.sent) == 1 and "My ind" in mgr.sent[0] and "no repainting seen" in mgr.sent[0]
+    c2, mgr2 = _check(monkeypatch)
+    c2.started -= 3600
+    c2.stop()
+    assert mgr2.sent == []  # stopped by the user: no message
+
+
+def test_bars_recorded_before_a_restart_use_their_own_history(monkeypatch):
+    c, _ = _check(monkeypatch)
+    c.watcher.tv.datas = [{"datetime": t} for t in range(6000, 9000, 60)]  # new watcher series starts at 6000
+
+    def fake(symbol, interval, study, candles, graphics):
+        end = 9000
+        bars = [{"datetime": t} for t in range(end - candles * 60, end, 60)]
+        first = bars[0]["datetime"]
+        # a recursive plot: its value depends on where the series starts
+        rows = {b["datetime"]: [b["datetime"], b["datetime"] - first] for b in bars}
+        return rows, bars, {}, []
+    monkeypatch.setattr(sw, "fetch_history", fake)
+    seg_of = {3000: 600, 7200: 6000}  # 3000 recorded before the restart (series from 600), 7200 after
+    rows, _ = c._history_by_segment(seg_of)
+    assert rows[3000][1] == 3000 - 600 and rows[7200][1] == 7200 - 6000
+
+
+def test_compare_every_scales_with_the_check_length():
+    assert sw.compare_every(20) == 5 and sw.compare_every(400) == 20 and sw.compare_every(1000) == 50
+
+
+def _gate_with(verdict_plots):
+    """A RepaintChecks holding one finished check of USER;abc on X 5 with these result plots."""
+    mgr = sw.RepaintChecks(lambda m: None)
+    c = sw.RepaintCheck.__new__(sw.RepaintCheck)
+    c.id, c.symbol, c.interval, c.name, c.study = "c1", "X", "5", "My Ind", {"id": "USER;abc", "version": "last", "inputs": {}}
+    c.state, c.error, c.started, c.target, c.comparing, c.finished_at = "done", None, 1.0, 20, False, 2.0
+    c.watcher, c.spec, c.flicker, c.snapshots, c._saved_bars = None, {"plots": []}, {}, {}, 20
+    c.result = {"at": 2, "plots": verdict_plots}
+    mgr.checks[c.id] = c
+    return mgr
+
+
+def _plot(col, kind, changed, title):
+    return {"col": col, "title": title, "kind": kind, "hidden": False, "checked": 20, "changed": changed, "examples": []}
+
+
+STUDY = {"id": "USER;abc", "version": "last", "inputs": {}}
+
+
+def test_gate_signals_repaint_blocks_any_alert():
+    mgr = _gate_with([_plot(2, "shape", 3, "Buy"), _plot(5, "line", 0, "basis")])
+    assert "3 buy / sell signal" in mgr.gate("X", "5", STUDY, [7])
+    assert mgr.gate("X", "15", STUDY, [7]) is None  # another interval: not this check
+    assert mgr.gate("X", "5", {**STUDY, "inputs": {"in_0": 9}}, [7]) is None  # other inputs: not this check
+
+
+def test_gate_lines_repaint_blocks_only_alerts_that_use_them():
+    mgr = _gate_with([_plot(2, "shape", 0, "Buy"), _plot(5, "line", 20, "basis3")])
+    assert mgr.gate("X", "5", STUDY, [2]) is None  # fires on the Buy signal, which held
+    assert "basis3, used by this alert" in mgr.gate("X", "5", STUDY, [2, 5])  # stop from basis3
+
+
+def test_alert_with_trade_signals_is_refused_then_allowed_when_confirmed(tmp_path):
+    eng = al.AlertEngine(str(tmp_path / "a.json"), lambda: None, lambda m: None)
+    eng._sync_watchers = lambda: None
+    eng.repaint_gate = _gate_with([_plot(2, "shape", 3, "Buy")]).gate
+    kw = dict(interval="5", study=STUDY, name="My Ind", cond={"col": 2, "op": "signal", "title": "Buy"})
+    with pytest.raises(al.RepaintBlocked):
+        eng.create("X", "study", action="buy", **kw)
+    n = eng.create("X", "study", action="none", **kw)  # notify only: fine
+    with pytest.raises(al.RepaintBlocked):
+        eng.update(n["id"], action="buy")
+    assert eng.list("X")[0]["action"] == "none"  # refused update changed nothing
+    ok = eng.update(n["id"], action="buy", allow_repaint=True)
+    assert ok["action"] == "buy" and ok["allow_repaint"] is True
+    assert eng.create("X", "study", action="sell", allow_repaint=True, **kw)["action"] == "sell"
+
+
+def test_firing_alert_does_not_send_signals_once_its_indicator_repaints(tmp_path, monkeypatch):
+    texts, emitted = [], []
+    eng = al.AlertEngine(str(tmp_path / "a.json"), lambda: None, lambda m: texts.append(m.get("text")))
+    eng._sync_watchers = lambda: None
+    eng.signals = type("S", (), {"emit": lambda self, *a: emitted.append(a) or ("queued", None)})()
+    a = eng.create("X", "study", action="buy", interval="5", study=STUDY, name="My Ind",
+                   cond={"col": 2, "op": "signal", "title": "Buy"})  # no check yet: allowed
+    eng.repaint_gate = _gate_with([_plot(2, "shape", 3, "Buy")]).gate  # a check finished later
+    monkeypatch.setattr(al, "send_external", lambda text: None)
+    eng._fire(a, 100.0)
+    assert emitted == [] and "signal not sent" in texts[-1] and "repaint check" in texts[-1]
+    eng._fire({**a, "allow_repaint": True}, 100.0)
+    assert len(emitted) == 1

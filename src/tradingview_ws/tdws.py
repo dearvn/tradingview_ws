@@ -350,8 +350,11 @@ class TradingViewWs:
         symbol = json.dumps({"symbol": self.symbol_id, "adjustment": "splits",
                              "session": "extended"}, separators=(",", ":"))
         self.send_message(ws, "resolve_symbol", [chart_session, "symbol_1", "=" + symbol])
+        # self.series_to: point-in-time series that ends at that bar time (what the chart showed then)
+        to = getattr(self, "series_to", None)
+        rng = ["bar_count", int(to), int(total_candle)] if to else total_candle
         self.send_message(ws, "create_series",
-                          [chart_session, "s1", "s1", "symbol_1", str(interval), total_candle])
+                          [chart_session, "s1", "s1", "symbol_1", str(interval), rng])
         return chart_session
 
     # ----------------------------------------------------------------- study

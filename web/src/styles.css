@@ -398,3 +398,22 @@ label.check { display: inline-flex; align-items: center; gap: 5px; cursor: point
 .lab-log { font-size: 11px; white-space: pre-wrap; background: #0003; padding: 6px; border-radius: 4px; }
 .alert-row .pos-long { color: #26a69a; }
 .alert-row .pos-short { color: #ef5350; }
+
+/* backtest of an indicator (Backtest.tsx) */
+.modal.study-tool.bt { width: min(640px, calc(100% - 32px)); }
+.bt .field-row .bt-role { min-width: 120px; color: var(--muted); font-size: 12px; }
+.bt-result { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
+.bt-table td, .bt-table th { white-space: nowrap; }
+.bt-equity { width: 100%; height: 90px; }
+.bt-equity path { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.bt-equity path.up { stroke: #26c6a5; }
+.bt-equity path.dn { stroke: #ff6b78; }
+.bt-equity .zero { stroke: var(--border); stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+.bt-warn { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.bt-verified { border-radius: 4px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.bt-verified.ok { background: #08998122; }
+.bt-verified.bad { background: #f2364522; }
+.bt progress { width: 100%; }
+.bt-mode { gap: 6px; }
+.bt-scan td:nth-child(2) { white-space: normal; min-width: 160px; }
+.bt-more { align-self: flex-start; }

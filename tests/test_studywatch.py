@@ -56,7 +56,7 @@ class FakeTV:
 
 def _watcher(spec):
     w = sw.StudyWatcher.__new__(sw.StudyWatcher)
-    w.spec, w.error, w.listeners, w.last_closed, w._seen = spec, None, set(), None, {}
+    w.spec, w.error, w.listeners, w.last_closed, w._seen, w._plots_forming = spec, None, set(), None, {}, False
     w.tv = FakeTV()
     got = []
     w.listeners.add(got.append)
@@ -85,6 +85,21 @@ def test_watcher_reports_closed_bars_and_flicker():
     assert ev["close"] == 3.0 and ev["prev_close"] == 2.0
     assert ev["flicker"] == [2]
     w._on_study(rows, [4], _bars(1, 2, 3, 4))  # same bar again: no duplicate
+    assert len(got) == 1
+
+
+def test_watcher_confirmed_bars_only_script():
+    """A script that never plots the forming bar: the closed bar's row arriving is the bar close."""
+    w, got = _watcher(SPEC)
+    rows = {1: [1, 5, 0, 0], 2: [2, 6, 0, 0]}
+    w._on_study(rows, [2], _bars(1, 2, 3))  # history: forming bar 3 has no row
+    assert got == [] and w.last_closed == 2
+    w._on_study(rows, [], _bars(1, 2, 3, 4))  # bar 4 opened, the study has not sent bar 3 yet
+    assert got == []
+    rows[3] = [3, 7, 1, 0]
+    w._on_study(rows, [3], _bars(1, 2, 3, 4))
+    assert len(got) == 1 and got[0]["time"] == 3 and got[0]["row"][2] == 1
+    w._on_study(rows, [3], _bars(1, 2, 3, 4))  # no duplicate
     assert len(got) == 1
 
 
@@ -152,3 +167,97 @@ def test_member_list_follows_cursor(monkeypatch):
     assert [m["username"] for m in out] == ["a", "b"]
     assert out[0]["expiration"] is None and out[1]["expiration"].startswith("2027")
     assert calls[1][0] == "/pine_perm/list_users/?c=X" and calls[1][1] is None
+
+
+def test_drawings_by_bar():
+    snap = {"labels": [{"id": "a", "t": 3, "text": "SELL", "style": "ldn"}, {"id": "b", "t": 3, "text": "BUY", "style": "lup"}],
+            "lines": [{"id": "c", "t1": 2, "t2": 9}, {"id": "d", "t1": 9, "t2": 2}], "boxes": [{"id": "e", "t1": 4, "t2": 5}]}
+    items = sw.draw_items(snap)
+    d = sw.drawings_by_bar(items)
+    assert d[3] == {"label": ["BUY|lup", "SELL|ldn"]}
+    assert d[2] == {"line": 2} and d[4] == {"box": 1}
+    assert sw.drawings_by_bar(items, skip={("label", "a")})[3] == {"label": ["BUY|lup"]}
+
+
+def test_moved_drawings_are_not_repaints():
+    recorded = [{"k": "label", "id": "r1", "t": 5, "key": "R1|to"},   # info label that follows the last bar
+                {"k": "label", "id": "buy", "t": 5, "key": "BUY|lup"},  # still there
+                {"k": "label", "id": "gone", "t": 5, "key": "SELL|ldn"}]  # deleted: a repaint candidate
+    now = [{"k": "label", "id": "r1", "t": 9, "key": "R1|to"}, {"k": "label", "id": "buy", "t": 5, "key": "BUY|lup"}]
+    assert sw.moved_drawings(recorded, now) == {("label", "r1")}
+
+
+def test_recreated_last_bar_label_is_not_a_repaint():
+    recorded = [{"k": "label", "id": "a1", "t": 5, "key": "U-R2: 2.5|to"},   # deleted and drawn again each bar
+                {"k": "label", "id": "s1", "t": 5, "key": "SELL|ldn"}]       # deleted signal: kept
+    now = [{"k": "label", "id": "a9", "t": 9, "key": "U-R2: 3.25|to"}, {"k": "label", "id": "x", "t": 7, "key": "SELL|ldn"}]
+    assert sw.moved_drawings(recorded, now) == {("label", "a1")}
+
+
+def test_line_plots_are_values_not_drawings():
+    c = sw.RepaintCheck.__new__(sw.RepaintCheck)
+    c.watcher = type("W", (), {"spec": {"plots": []}, "status": "connected"})()
+    c.result = {"at": 1, "plots": [{"col": 3, "title": "basis", "kind": "line", "hidden": False,
+                                    "checked": 5, "changed": 5, "examples": []}]}
+    c.flicker, c.snapshots = {}, {}
+    for k in ("id", "symbol", "interval", "name", "study", "state", "error", "started", "target", "comparing"):
+        setattr(c, k, None)
+    info = c.info()
+    assert info["values_changed"] == 5 and info["signals_changed"] == 0
+    assert info["verdict"] == "values" and info["changed_cols"] == [3] and info["plots"][0]["signal"] is False
+
+
+def test_diff_drawings_label_repaint():
+    live = {1: {}, 2: {"label": ["BUY|lup"]}, 3: {}, 4: {"line": 1}}
+    hist = {0: {"label": ["BUY|lup"]}, 2: {}, 3: {"label": ["SELL|ldn"]}, 4: {"line": 1},
+            9: {"label": ["SELL|ldn"]}}  # BUY gone at 2, SELL appeared in the past at 3
+    out = {p["kind"]: p for p in sw.diff_drawings(live, hist)}
+    assert set(out) == {"label", "line"}  # no boxes anywhere: not reported
+    lb = out["label"]
+    assert lb["col"] == -1 and lb["checked"] == 4 and lb["changed"] == 2
+    assert lb["examples"] == [[2, "BUY", None], [3, None, "SELL"]]
+    assert out["line"]["changed"] == 0
+
+
+def test_diff_drawings_ignores_bars_before_pine_drawing_limit():
+    hist = {t: {"label": ["X|ldn"]} for t in range(100, 100 + sw.DRAW_CAP)}
+    live = {50: {"label": ["X|ldn"]}, 100: {"label": ["X|ldn"]}}  # bar 50's label was deleted by max_labels_count
+    lb = sw.diff_drawings(live, hist)[0]
+    assert lb["checked"] == 1 and lb["changed"] == 0
+
+
+def test_repaint_verdict_counts_drawings():
+    c = sw.RepaintCheck.__new__(sw.RepaintCheck)
+    c.watcher = type("W", (), {"spec": {"plots": []}, "status": "connected"})()
+    c.result = {"at": 1, "plots": [{"col": -1, "title": "Labels", "kind": "label", "hidden": False,
+                                    "checked": 5, "changed": 1, "examples": []}]}
+    c.flicker, c.snapshots = {}, {}
+    for k in ("id", "symbol", "interval", "name", "study", "state", "error", "started", "target", "comparing"):
+        setattr(c, k, None)
+    info = c.info()
+    assert info["verdict"] == "repaints" and info["signals_changed"] == 1
+
+
+def test_repaint_history_starts_at_watcher_first_bar(monkeypatch):
+    c = sw.RepaintCheck.__new__(sw.RepaintCheck)
+    c.id, c.symbol, c.interval, c.study = "x", "S", "1", {}
+    c.watcher = type("W", (), {})()
+    c.watcher.tv = type("T", (), {"datas": [{"datetime": t} for t in range(10, 20)]})()  # 10 bars from t=10
+    asked = []
+
+    def fake(symbol, interval, study, candles, graphics):
+        asked.append(candles)
+        bars = [{"datetime": t} for t in range(22 - candles, 22)]  # two new bars since: ends at 21
+        return {b["datetime"]: [b["datetime"]] for b in bars}, bars, {}, []
+    monkeypatch.setattr(sw, "fetch_history", fake)
+    c.watcher.tv.datas  # noqa
+    rows, _ = c._history()
+    assert min(rows) == 10 and asked == [50, 12]
+
+
+def test_last_bar_only_labels_are_markers():
+    hist = {1: {"label": ["BUY|lup"]}, 9: {"label": ["U-R2: 3|to"]}}  # 9 = newest bar
+    live = {2: {"label": ["U-S3: 0.5|to"]},           # status text, never left on a closed bar: skipped
+            3: {"label": ["BUY|lup"]}}                # a BUY gone from history: repaint
+    lb = sw.diff_drawings(live, hist)[0]
+    assert lb["changed"] == 1 and lb["examples"] == [[3, "BUY", None]]

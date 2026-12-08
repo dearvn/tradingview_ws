@@ -149,14 +149,49 @@ export type ProStatus = {
 };
 /** Repaint check of a Pine study (server/studywatch.py). */
 export type RepaintPlot = { col: number; title: string; kind: string; hidden: boolean; checked: number; changed: number;
-  examples: [number, number | null, number | null][] };
+  signal?: boolean;  // a buy / sell signal (shape, char, arrow, alertcondition, drawing), not a line value
+  examples: [number, number | string | null, number | string | null][] };  // drawings (col < 0): text
 export type RepaintCheck = {
   id: string; symbol: string; interval: string; name: string; study: { id: string; version: string; inputs: Record<string, unknown> };
   state: "running" | "done" | "error" | "stopped"; error: string | null; started: number; bars: number; target: number;
-  watcher: string; comparing: boolean; verdict: "pending" | "clean" | "intrabar" | "repaints";
-  signals_changed: number; values_changed: number; flicker: { col: number; title: string | null; count: number }[];
+  watcher: string; comparing: boolean; verdict: "pending" | "clean" | "intrabar" | "values" | "repaints";
+  signals_changed: number; values_changed: number; changed_cols?: number[]; flicker: { col: number; title: string | null; count: number }[];
   compared_at: number | null; plots: RepaintPlot[];
 };
+/** Backtest of a Pine indicator on TradingView history (server/pinebt.py). */
+export type BtStats = { n: number; avg_r: number | null; avg_r_gross: number | null; sum_r: number | null; win_rate: number | null;
+  profit_factor: number | null; max_dd_r: number | null; ci: [number | null, number | null]; avg_bars: number | null; ambiguous: number };
+export type BtWarning = { code: "repaint_unchecked" | "repaints" | "repaint_values" | "intrabar" | "live_mismatch" | "fill" | "cost" | "same_bar" | "unstable" | "few_trades" | "blocked" | "pit_repaint" | "pit_drift";
+  [k: string]: unknown };
+export type BtCond = { col: number; op: "signal" | "cross" | "cross_up" | "cross_down"; ref?: "close" | "value"; value?: number; title?: string };
+export type BtRule = { long?: BtCond | null; short?: BtCond | null; exit_long?: BtCond | null; exit_short?: BtCond | null };
+export type Backtest = {
+  mode?: "backtest";
+  symbol: string; name: string; interval: string; bars: number; from: number; to: number; indicator_from: number;
+  tick: number; cost: number; cost_src: string; fills: { close: BtStats; next_open: BtStats }; halves: BtStats[];
+  regimes: Record<string, { n: number; avg_r: number | null; win_rate: number | null }>; signals: number; blocked: number;
+  repaint: "unchecked" | "pending" | "clean" | "intrabar" | "values" | "repaints"; repaint_check: string | null; live_alerts: number;
+  reconcile: { from: number; to: number; live: number; history: number; matched: number; n_live_only: number; n_history_only: number;
+    live_only: [number, string][]; history_only: [number, string][] } | null;
+  verdict: "promising" | "unproven" | "no_edge" | "insufficient" | "repaints"; warnings: BtWarning[];
+  trades: { side: string; entry: number; exit: number | null; t0: number; t1: number | null; reason: string; r: number | null; sl: number | null; tp: number | null }[];
+  equity: [number, number][];
+  /** history vs what the chart showed at each checked bar's close (server/pit.py) */
+  verified: { checked: number; missing: number; confirmed: number; only_history: number; only_pit: number; drift: number;
+    examples: { t: number; action: string; history: boolean; at_close: boolean }[];
+    window: { from: number; to: number; bars: number; at_close: BtStats; history: BtStats } | null } | null;
+  pit: { fetched: number; cached: number; asked: number; capped: number } | null;
+};
+export type BtScanSignal = { col: number; title: string; text: string; kind: string; side: "buy" | "sell"; why: string[];
+  stats: BtStats & { ci_adj: [number | null, number | null] }; halves: (number | null)[]; blocked: number;
+  verified: { checked: number; confirmed: number; only_history: number; only_pit: number } | null;
+  verdict: "promising" | "unproven" | "no_edge" | "insufficient" | "repaints" | "silent" };
+export type BtScan = { mode: "scan"; symbol: string; name: string; interval: string; bars: number; from: number; to: number;
+  cost: number; cost_src: string; tested: number; candidates: number; alpha: number; hold: number; k_atr: number; tp_r: number;
+  own_risk: boolean; signals: BtScanSignal[]; pit: Backtest["pit"] };
+export type SignalGuess = { col: number; side: "buy" | "sell" | "exit" | null; score: number; why: string[] };
+export type BtJob = { id: string; symbol: string; interval: string; state: "running" | "done" | "error"; stage: "history" | "verify" | null;
+  done: number; total: number; started: number; result: Backtest | BtScan | null; error: string | null; name?: string };
 /** A member of an invite-only script. expiration null = never expires. */
 export type Member = { username: string; userpic: string | null; created: string | null; expiration: string | null };
 export type NotifyPatch = { telegram_bot_token?: string; telegram_chat_id?: string; discord_webhook_url?: string };
@@ -210,6 +245,7 @@ export type ServerEvent =
   | { type: "drawings"; symbol: string; drawings: unknown[]; client: string }
   | { type: "pro"; status: ProStatus }
   | { type: "repaint"; check: RepaintCheck }
+  | { type: "pinebt"; job: BtJob }
   | { type: "signal"; item: SignalItem }
   | { type: "lab"; state: LabState };
 
@@ -289,6 +325,13 @@ export const api = {
   repaintChecks: () => getJson<RepaintCheck[]>("/api/repaint"),
   startRepaint: (b: { symbol: string; interval: string; study: StudyRef | RepaintCheck["study"]; name: string; bars: number }) =>
     send<RepaintCheck>("POST", "/api/repaint", { ...b, study: { id: b.study.id, version: b.study.version, inputs: b.study.inputs } }),
+  pineBacktest: (b: { symbol: string; interval: string; study: StudyRef; rule: BtRule; risk?: Risk | null; bars?: number;
+    verify_window?: number; verify_older?: number; mode?: "backtest" | "scan" }) =>
+    send<BtJob>("POST", "/api/pinebt", { ...b, study: { id: b.study.id, version: b.study.version, inputs: b.study.inputs } }),
+  classifyPlots: (plots: StudyPlot[]) =>
+    send<{ plots: SignalGuess[]; suggest: { long: number | null; short: number | null } }>("POST", "/api/pinebt/classify", { plots }),
+  pineBacktestJob: (id: string) => getJson<BtJob>(`/api/pinebt/${id}`),
+  cancelPineBacktest: (id: string) => send<{ ok: boolean }>("DELETE", `/api/pinebt/${id}`),
   removeRepaint: (id: string) => send<{ ok: boolean }>("DELETE", `/api/repaint/${id}`),
   tvLayout: (url: string) => getJson<TvLayout>(`/api/tv/layouts/${encodeURIComponent(url)}`),
   chain: (symbol: string, expiration: number, price?: number, widthPct = 5) =>

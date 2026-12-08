@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, stream, SIGNAL_ACTIONS, type AlertCreate, type Risk, type SignalAction, type RepaintCheck, type StudyCond, type StudyPlot, type StudyRef, type StudySpec } from "./api";
+import { api, stream, SIGNAL_ACTIONS, type AlertCreate, type Risk, type SignalAction, type RepaintCheck, type RepaintPlot, type StudyCond, type StudyPlot, type StudyRef, type StudySpec } from "./api";
 import { ivLabel } from "./chart/types";
 import { t } from "./i18n";
 import { ACTION_LABEL } from "./alerts";
 import { EMPTY_RISK, RiskEditor } from "./RiskEditor";
 
-const SIGNAL = new Set(["shape", "char", "arrow", "alert"]);
-const LINE = new Set(["line", "histogram", "area", "step", "circles", "cross", "columns"]);
+export const SIGNAL = new Set(["shape", "char", "arrow", "alert"]);
+export const LINE = new Set(["line", "histogram", "area", "step", "circles", "cross", "columns"]);
 
-function useEscape(onClose: () => void) {
+export function useEscape(onClose: () => void) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -29,7 +29,7 @@ const plotName = (p: StudyPlot) => {
   }
   return s;
 };
-const plotLabel = (p: StudyPlot, all?: StudyPlot[]) => {
+export const plotLabel = (p: StudyPlot, all?: StudyPlot[]) => {
   const s = plotName(p);
   return all && all.filter((q) => q !== p && plotName(q) === s).length ? `${s} #${p.col}` : s;
 };
@@ -157,7 +157,8 @@ const VERDICT: Record<RepaintCheck["verdict"], [string, string]> = {
   pending: ["", "Waiting for the first comparison…"],
   clean: ["ok", "No repainting seen"],
   intrabar: ["warn", "Signals flicker inside the bar"],
-  repaints: ["bad", "Repaints"],
+  values: ["warn", "Signals hold · some lines repaint"],
+  repaints: ["bad", "Signals repaint"],
 };
 
 export function RepaintDialog({ symbol, interval, study, name, onClose }: {
@@ -189,7 +190,7 @@ export function RepaintDialog({ symbol, interval, study, name, onClose }: {
 
   const mins = minutes(interval);
   const changed = useMemo(() => (check?.plots ?? []).filter((p) => p.changed > 0 && !p.hidden), [check]);
-  const fmt = (v: number | null) => (v == null ? "na" : Math.abs(v) >= 1000 ? v.toFixed(2) : String(+v.toPrecision(6)));
+  const fmt = (v: number | string | null, draw = false) => (v == null ? (draw ? "—" : "na") : typeof v === "string" ? v : Math.abs(v) >= 1000 ? v.toFixed(2) : String(+v.toPrecision(6)));
 
   if (min) {
     const v = check && check.verdict !== "pending" ? VERDICT[check.verdict] : null;
@@ -219,7 +220,8 @@ export function RepaintDialog({ symbol, interval, study, name, onClose }: {
 
         {check === null && <>
           <p className="small">
-            {t("The server records what the indicator shows at the close of every bar, then asks TradingView to compute the same bars again from history and compares. A script that repaints shows different values or signals in history than it did live.")}
+            {t("The server records what the indicator shows at the close of every bar, then asks TradingView to compute the same bars again from history and compares. A script that repaints shows different values or signals in history than it did live.")}{" "}
+            {t("Labels, lines and boxes the script draws are compared too: a label that appears or disappears on a closed bar is a repainted signal.")}
           </p>
           <div className="field-row">
             <span>{t("Watch")}</span>
@@ -248,20 +250,14 @@ export function RepaintDialog({ symbol, interval, study, name, onClose }: {
             {t("Over {n} closed bars, history matched what was shown live.", { n: check.bars })}
             {check.state === "running" && " " + t("Longer runs give a stronger answer.")}
           </p>}
-          {changed.length > 0 && <>
-            <p className="small">{t("Values that changed after the bar closed:")}</p>
-            <table className="repaint-table">
-              <thead><tr><th>{t("Plot")}</th><th>{t("Changed")}</th><th>{t("Example (live → history)")}</th></tr></thead>
-              <tbody>{changed.map((p) => (
-                <tr key={p.col}>
-                  <td>{p.title}</td>
-                  <td className="dn">{p.changed} / {p.checked}</td>
-                  <td className="muted small">{p.examples.slice(0, 2).map(([tm, a, b]) =>
-                    `${new Date(tm * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${fmt(a)} → ${fmt(b)}`).join(" · ")}</td>
-                </tr>))}
-              </tbody>
-            </table>
-          </>}
+          {check.verdict === "repaints" && <p className="small">
+            {t("Buy / sell signals shown at the bar close are different in history. A backtest of these signals shows trades you could not have taken live.")}
+          </p>}
+          {check.verdict === "values" && <p className="small">
+            {t("Every buy / sell signal matched. Some lines changed after the bar closed: do not trade or set stops off those lines; the signals themselves are fine.")}
+          </p>}
+          <ChangedTable title={t("Signals that changed after the bar closed")} rows={changed.filter((p) => p.signal)} fmt={fmt} />
+          <ChangedTable title={t("Lines / values that changed after the bar closed")} rows={changed.filter((p) => !p.signal)} fmt={fmt} />
           {check.flicker.length > 0 && <p className="small">
             {t("Signals that showed during a bar and were gone at its close:")}{" "}
             {check.flicker.map((f) => `${f.title ?? f.col} ×${f.count}`).join(", ")}.{" "}
@@ -276,6 +272,27 @@ export function RepaintDialog({ symbol, interval, study, name, onClose }: {
       </div>
     </div>
   );
+}
+
+function ChangedTable({ title, rows, fmt }: {
+  title: string; rows: RepaintPlot[]; fmt: (v: number | string | null, draw?: boolean) => string;
+}) {
+  if (!rows.length) return null;
+  const tm = (s: number) => new Date(s * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return <>
+    <p className="small">{title}:</p>
+    <table className="repaint-table">
+      <thead><tr><th>{t("Plot")}</th><th>{t("Changed")}</th><th>{t("Example (live → history)")}</th></tr></thead>
+      <tbody>{rows.map((p) => (
+        <tr key={p.col}>
+          <td>{p.col < 0 ? t(p.title) : p.title}</td>
+          <td className="dn">{p.changed} / {p.checked}</td>
+          <td className="muted small">{p.examples.slice(0, 2).map(([s, a, b]) =>
+            `${tm(s)}: ${fmt(a, p.col < 0)} → ${fmt(b, p.col < 0)}`).join(" · ")}</td>
+        </tr>))}
+      </tbody>
+    </table>
+  </>;
 }
 
 function fmtDuration(min: number) {

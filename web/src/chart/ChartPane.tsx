@@ -7,6 +7,7 @@ import { api, barsKey, quoteKey, stream, studyKey, type Bar, type EM, type Quote
 import { tradeMarks } from "./trades";
 import { StudyTables } from "./StudyTables";
 import { RepaintDialog, StudyAlertDialog } from "../StudyTools";
+import { BacktestDialog } from "../Backtest";
 import { StudyLayer, unsupportedKinds } from "./studies";
 import { bollinger, ema, rsi, vwap, type Point } from "../indicators";
 import { Coords, hitTest, uid, type Drawing, type Hit, type Pt, type Tool } from "../drawings";
@@ -89,7 +90,7 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
   const layers = useRef<Record<string, StudyLayer>>({});
   const graphics = useRef<Record<string, StudyGraphics>>({}); // read by the overlay render loop
   const [tables, setTables] = useState<Record<string, StudyTable[]>>({});
-  const [studyTool, setStudyTool] = useState<{ kind: "alert" | "repaint"; uid: string } | null>(null);
+  const [studyTool, setStudyTool] = useState<{ kind: "alert" | "repaint" | "backtest"; uid: string } | null>(null);
 
   const [account, setAccountRaw] = useState<Account>(loadAccount);
   const [contract, setContractRaw] = useState<number | null>(() => loadContract(symbol));
@@ -760,6 +761,8 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
                       onClick={() => setStudyTool({ kind: "alert", uid: s.uid })}>🔔</button>
                     <button aria-label={t("Repaint check")} title={t("Repaint check")}
                       onClick={() => setStudyTool({ kind: "repaint", uid: s.uid })}>⟲</button>
+                    <button aria-label={t("Backtest")} title={t("Backtest (verified at the bar close)")}
+                      onClick={() => setStudyTool({ kind: "backtest", uid: s.uid })}>📊</button>
                   </>}
                   <button aria-label={s.hidden ? t("Show") : t("Hide")} title={s.hidden ? t("Show") : t("Hide")}
                     onClick={() => props.onStudies(studies.map((x) => (x.uid === s.uid ? { ...x, hidden: !x.hidden } : x)))}>{s.hidden ? "◌" : "◉"}</button>
@@ -776,7 +779,9 @@ export const ChartPane = forwardRef<PaneHandle, Props>(function ChartPane(props,
         const close = () => setStudyTool(null);
         return studyTool.kind === "alert"
           ? <StudyAlertDialog symbol={symbol} interval={interval} study={s} spec={spec} onCreate={al.create} onClose={close} />
-          : <RepaintDialog symbol={symbol} interval={interval} study={s} name={spec.title || s.name} onClose={close} />;
+          : studyTool.kind === "backtest"
+            ? <BacktestDialog symbol={symbol} interval={interval} study={s} spec={spec} onClose={close} />
+            : <RepaintDialog symbol={symbol} interval={interval} study={s} name={spec.title || s.name} onClose={close} />;
       })()}
       {loading && !error && <div className="loading"><span className="spinner" />{t("Loading {sym}…", { sym: symbol })}</div>}
       {error && <div className="pane-banner bad">⚠ {error}</div>}

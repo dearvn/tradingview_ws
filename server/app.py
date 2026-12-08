@@ -29,7 +29,9 @@ import asyncio
 import logging
 import os
 import re
+import threading
 import time
+import uuid
 from typing import Any, Optional
 
 import requests
@@ -46,10 +48,13 @@ from . import signals as sig_mod
 from . import sigstats
 from . import canary as canary_mod
 from .monitor import Monitor
-from .hubs import acquire, hub_key, hubs, release
+from .hubs import acquire, hub_key, hubs, release, study_hash
 from .ivhistory import IVHistory
 from . import members as tv_members
-from .studywatch import RepaintChecks
+from .studywatch import RepaintChecks, fetch_history
+from . import pinebt
+from . import sigclass
+from . import pit as pit_mod
 from . import pro as pro_mod
 
 from tradingview_ws import options as tv_options  # noqa: E402
@@ -68,6 +73,7 @@ iv_history = IVHistory()
 monitor = Monitor(JsonStore(os.path.join(DATA, "lab.json"), {}), sigstats.fetch_bars, canary_mod.run,
                   lambda: signal_bus.log.list(2000), send_external, broadcast)
 repaint_checks = RepaintChecks(broadcast)
+pit_store = pit_mod.PitStore(os.path.join(DATA, "pit.db"))
 pro = pro_mod.Pro(SECRETS, on_change=lambda st: broadcast({"type": "pro", "status": st}))
 STARTED = time.time()
 
@@ -474,6 +480,134 @@ def repaint_start(body: RepaintIn):
                                     max(3, min(int(body.bars), 200)))
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+class PineBacktestIn(BaseModel):
+    symbol: str
+    interval: str
+    study: dict[str, Any]
+    rule: dict[str, Any] = {}
+    risk: Optional[dict[str, Any]] = None
+    bars: int = 5000
+    verify_window: int = 100     # last N closed bars checked point in time (both kinds of repaint)
+    verify_older: int = 50       # + up to N older history signals (signals made up afterwards)
+    mode: str = "backtest"       # backtest: the rule | scan: every buy / sell signal plot alone, ranked
+
+
+_bt_jobs = {}
+_bt_lock = threading.Lock()
+
+
+def _bt_update(job, **kw):
+    job.update(kw)
+    broadcast({"type": "pinebt", "job": {k: v for k, v in job.items() if k != "cancel"}})
+
+
+def _bt_run(job, body, study, rule, risk):
+    symbol, iv, h = job["symbol"], body.interval, study_hash(study)
+    try:
+        _bt_update(job, stage="history")
+        rows, bars, spec = fetch_history(symbol, iv, study, candles=max(300, min(int(body.bars), 5000)),
+                                         timeout=120, settle=4.0)
+        _bt_update(job, name=spec.get("title") or "")
+        recs, window, pit_info = None, None, None
+        n_win, n_old = max(0, min(body.verify_window, 300)), max(0, min(body.verify_older, 100))
+        cost = sig_mod.cost_by_root(signal_bus.log.list(2000)).get(sig_mod.root_of(symbol))
+        cost_kw = dict(cost=cost["cost"] if cost else None,
+                       cost_src=f"measured on MT5 ({cost['n']} reports)" if cost else None)
+        if body.mode == "scan":
+            if n_win or n_old:
+                cols = [p["col"] for p in spec["plots"] if sigclass.classify(p)["side"] in ("buy", "sell")]
+                window, older = pinebt.scan_pit_times(bars, rows, cols, n_win, min(n_old, 10))
+                _bt_update(job, stage="verify", done=0, total=len(window) + len(older))
+                recs, pit_info = pit_mod.point_in_time(
+                    pit_store, symbol, iv, study, window + older,
+                    progress=lambda d, n: _bt_update(job, done=d, total=n), cancel=lambda: job["cancel"])
+            out = pinebt.scan(bars, rows, iv, spec["plots"], risk=risk, pit=recs, **cost_kw)
+            out.update(mode="scan", symbol=symbol, name=spec.get("title") or "", pit=pit_info)
+            _bt_update(job, state="done", stage=None, result=out)
+            return
+        if n_win or n_old:
+            window, older = pinebt.pit_times(bars, rows, rule, n_win, n_old)
+            _bt_update(job, stage="verify", done=0, total=len(window) + len(older))
+            recs, pit_info = pit_mod.point_in_time(
+                pit_store, symbol, iv, study, window + older,
+                progress=lambda d, n: _bt_update(job, done=d, total=n), cancel=lambda: job["cancel"])
+        # the newest finished live repaint check of exactly this indicator (inputs included) on this chart
+        checks = [c for c in repaint_checks.list() if c["symbol"] == symbol and c["interval"] == iv
+                  and study_hash(c["study"]) == h and c["verdict"] != "pending"]
+        # what the user's live alerts on this indicator actually fired (blocked signals included)
+        ids = {a["id"] for a in alert_engine.list(symbol) if a.get("kind") == "study" and a.get("interval") == iv
+               and a.get("study") and study_hash(a["study"]) == h}
+        live = []
+        for it in (signal_bus.log.list(2000, symbol=symbol) if ids else []):
+            sg = it["signal"]
+            if (sg.get("source") or {}).get("alert_id") in ids and sg.get("bar_time") and not sg.get("test"):
+                live.append((int(sg["bar_time"]), sg["action"]))
+        out = pinebt.run(bars, rows, iv, rule, risk, **cost_kw,
+                         repaint=pinebt.repaint_for_rule(checks[0] if checks else None, rule, risk),
+                         live=live, pit=recs, window=window)
+        out.update(mode="backtest", symbol=symbol, name=spec.get("title") or "", rule=rule, risk=risk, pit=pit_info,
+                   repaint_check=checks[0]["id"] if checks else None, live_alerts=len(ids))
+        _bt_update(job, state="done", stage=None, result=out)
+    except Exception as e:
+        log.warning("pine backtest %s failed: %s", job["id"], e)
+        _bt_update(job, state="error", stage=None, error=str(e)[:300])
+
+
+@app.post("/api/pinebt")
+def pine_backtest(body: PineBacktestIn):
+    """Start a backtest of the user's indicator: history replay + point-in-time verification (server/pinebt.py,
+    server/pit.py). Progress and the result arrive as {"type": "pinebt", "job"} events and via GET."""
+    _tv_session()
+    try:
+        study = _study_ref(body.study)
+        if not re.fullmatch(r"\d{1,4}[SHDWM]?|[DWM]|1[DWM]", body.interval):
+            raise ValueError("bad interval")
+        if body.mode not in ("backtest", "scan"):
+            raise ValueError("mode must be backtest or scan")
+        rule = pinebt.clean_rule(body.rule) if body.mode == "backtest" else None
+        risk = sig_mod.clean_risk(body.risk)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    with _bt_lock:
+        if sum(j["state"] == "running" for j in _bt_jobs.values()) >= 2:
+            raise HTTPException(429, "two backtests are already running")
+        for old in sorted(_bt_jobs.values(), key=lambda j: j["started"])[:-10]:
+            _bt_jobs.pop(old["id"], None)
+        job = {"id": uuid.uuid4().hex[:10], "symbol": body.symbol.upper(), "interval": body.interval,
+               "study": study, "state": "running", "stage": "history", "done": 0, "total": 0,
+               "started": time.time(), "result": None, "error": None, "cancel": False}
+        _bt_jobs[job["id"]] = job
+    threading.Thread(target=_bt_run, args=(job, body, study, rule, risk), daemon=True, name=f"pinebt:{job['id']}").start()
+    return {k: v for k, v in job.items() if k != "cancel"}
+
+
+class ClassifyIn(BaseModel):
+    plots: list[dict[str, Any]]
+
+
+@app.post("/api/pinebt/classify")
+def pine_classify(body: ClassifyIn):
+    """Buy / sell / exit guess for each signal plot + the default pair (server/sigclass.py). No TradingView call."""
+    plots = [p for p in body.plots[:500] if isinstance(p, dict) and isinstance(p.get("col"), int)]
+    return {"plots": sigclass.classify_all(plots), "suggest": sigclass.suggest(plots)}
+
+
+@app.get("/api/pinebt/{job_id}")
+def pine_backtest_get(job_id: str):
+    job = _bt_jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "no such backtest")
+    return {k: v for k, v in job.items() if k != "cancel"}
+
+
+@app.delete("/api/pinebt/{job_id}")
+def pine_backtest_cancel(job_id: str):
+    job = _bt_jobs.get(job_id)
+    if job:
+        job["cancel"] = True     # point-in-time requests already cached are kept
+    return {"ok": True}
 
 
 @app.delete("/api/repaint/{check_id}")

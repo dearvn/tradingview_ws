@@ -9,8 +9,9 @@ few parameters. For one (symbol, interval):
      signals at bar close, stop / target checked bar by bar, opposite signal reverses, one position per side)
   3. each trade pays a round-trip cost (spread + slippage, in price units) -> net R
   4. per family the OOS trades of the 5 windows decide the verdict: bootstrap 95% interval of their average R
-       candidate     interval entirely above 0 (and IS average > 0)
-       unproven      average > 0 but the interval includes 0
+       candidate     interval entirely above 0, IS average > 0, and the same trades entered at random bars
+                     (same side / stop / target / holding time) do clearly worse (placebo p <= PLACEBO_P)
+       unproven      average > 0 but the interval includes 0, or random entries do about as well
        reject        average <= 0
        insufficient  fewer than MIN_TRADES OOS trades
   5. trades are tagged with the market regime at entry (Kaufman efficiency ratio: trend / range) so a
@@ -167,6 +168,84 @@ def label(family, p):
 
 
 # ------------------------------------------------------------------ evaluation
+PLACEBO_RUNS = 200
+PLACEBO_P = 0.05
+
+
+def placebo(trades, bars, iv_s, cost, runs=PLACEBO_RUNS, seed=11):
+    """Same trades entered at random bars: does the signal beat a coin flip with the same exits?
+
+    Each closed trade is replayed ``runs`` times at a random bar (entry at its open): same side, same stop and
+    target as multiples of ATR(14) at the bar before, same cost, held at most as long as the real trade when it
+    was closed by a rule / time (a stop / target exit may run up to the longest real trade). A signal with an
+    edge should give an average R that random entries rarely reach: p = chance that random entries average at
+    least the real R (one-sided). Win rate / R of the placebo = what the exits alone
+    give, so a high win rate that the placebo also has is the exits, not the signal."""
+    closed = [t for t in trades if t["reason"] not in ("open", "no_data") and t["r"] is not None]
+    atrs = atr(bars)
+    pool = [j for j in range(1, len(bars)) if atrs[j - 1]]
+    if len(closed) < 2 or len(pool) < 20:
+        return None
+    times = [b["datetime"] for b in bars]
+    longest = max(t["bars"] or 1 for t in closed)
+    specs = []
+    for t in closed:
+        i = max(1, min(len(bars) - 1, _idx(times, t["t0"])))
+        a = atrs[i - 1] or atrs[i]
+        if not a:
+            continue
+        sl = abs(t["entry"] - t["sl"]) / a if t.get("sl") else None
+        tp = abs(t["tp"] - t["entry"]) / a if t.get("tp") else None
+        hold = longest if t["reason"] in ("sl", "tp") else max(1, t["bars"] or 1)
+        specs.append(("long" if t["side"] == "long" else "short", sl, tp, hold))
+    if len(specs) < 2:
+        return None
+    real = sum(t["r"] for t in closed) / len(closed)
+    rnd = random.Random(seed)
+    means, wins = [], []
+    for _ in range(runs):
+        rs = []
+        for side, sl, tp, hold in specs:
+            j = rnd.choice(pool)
+            r = _placebo_trade(bars, j, atrs[j - 1], side, sl, tp, hold, cost)
+            if r is not None:
+                rs.append(r)
+        if rs:
+            means.append(sum(rs) / len(rs))
+            wins.append(sum(r > 0 for r in rs) / len(rs))
+    if not means:
+        return None
+    mu = sum(means) / len(means)
+    sd = math.sqrt(sum((m - mu) ** 2 for m in means) / max(1, len(means) - 1))
+    # the average of many trades is close to normal, so the tail is read from mean / sd of the runs: an empirical
+    # count could not go below 1 / runs, too coarse for the Bonferroni levels of a scan
+    p = 0.5 * math.erfc((real - mu) / sd / math.sqrt(2)) if sd > 0 else (0.0 if real > mu else 1.0)
+    means.sort()
+    return {"runs": len(means), "avg_r": round(mu, 3), "win_rate": round(sum(wins) / len(wins), 3),
+            "p95": round(means[min(len(means) - 1, int(0.95 * len(means)))], 3), "real": round(real, 3),
+            "p": round(p, 5)}
+
+
+def _placebo_trade(bars, j, a, side, sl_atr, tp_atr, hold, cost):
+    """One random entry at bar j's open -> R net of cost (stop distance, else ATR, as in trades_net)."""
+    k = 1 if side == "long" else -1
+    entry = bars[j]["open"]
+    sl = entry - k * sl_atr * a if sl_atr else None
+    tp = entry + k * tp_atr * a if tp_atr else None
+    pos = sigstats._Pos({"id": "p", "price": entry, "sl": sl, "tp": tp, "symbol": ""}, side, bars[j]["datetime"])
+    end = min(len(bars), j + hold)
+    for b in bars[j:end]:
+        hit = pos.bar(b)
+        if hit:
+            break
+    else:
+        hit = (pos.last, "time")
+    if hit[0] is None:
+        return None
+    unit = pos.risk or a
+    return (k * (hit[0] - entry) - cost) / unit
+
+
 def bootstrap_ci(xs, n=BOOT, seed=7):
     """95% interval of the mean (percentile bootstrap, fixed seed: the same data gives the same answer)."""
     if len(xs) < 2:
@@ -215,13 +294,49 @@ def summarize(trades):
             "avg_bars": agg["avg_bars"]}
 
 
-def verdict(is_s, oos_s):
+def verdict(is_s, oos_s, plc=None):
     if oos_s["n"] < MIN_TRADES:
         return "insufficient"
     if (oos_s["avg_r"] or 0) <= 0:
         return "reject"
     lo = oos_s["ci"][0]
-    return "candidate" if lo is not None and lo > 0 and (is_s["avg_r"] or 0) > 0 else "unproven"
+    ok = lo is not None and lo > 0 and (is_s["avg_r"] or 0) > 0 and (plc is None or plc["p"] <= PLACEBO_P)
+    return "candidate" if ok else "unproven"
+
+
+def reasons(is_s, oos_s, plc=None):
+    """Every gate a family failed, as codes + numbers (empty for a candidate): kept in the journal so the
+    gates themselves can be scored later (server/monitor.py)."""
+    out = []
+    if oos_s["n"] < MIN_TRADES:
+        out.append({"code": "few_trades", "n": oos_s["n"], "min": MIN_TRADES})
+    if oos_s["avg_r"] is not None and oos_s["avg_r"] <= 0:
+        out.append({"code": "loses", "avg_r": oos_s["avg_r"]})
+    lo, hi = oos_s["ci"]
+    if oos_s["n"] >= MIN_TRADES and (oos_s["avg_r"] or 0) > 0 and (lo is None or lo <= 0):
+        out.append({"code": "ci_includes_0", "lo": lo, "hi": hi})
+    if (is_s["avg_r"] or 0) <= 0:
+        out.append({"code": "in_sample_loses", "avg_r": is_s["avg_r"]})
+    if plc and plc["p"] > PLACEBO_P:
+        out.append({"code": "placebo", "real": plc["real"], "placebo": plc["avg_r"], "p": plc["p"]})
+    return out
+
+
+def reason_text(r):
+    c = r["code"]
+    if c == "few_trades":
+        return f"{r['n']} OOS trades < {r['min']}"
+    if c == "loses":
+        return f"OOS avg {r['avg_r']:+.2f}R <= 0"
+    if c == "ci_includes_0":
+        lo = "-" if r["lo"] is None else f"{r['lo']:+.2f}"
+        hi = "-" if r["hi"] is None else f"{r['hi']:+.2f}"
+        return f"95% interval {lo}..{hi} includes 0"
+    if c == "in_sample_loses":
+        return "in-sample avg <= 0"
+    if c == "placebo":
+        return f"random entries do as well ({r['placebo']:+.2f}R vs {r['real']:+.2f}R, p={r['p']:.3f})"
+    return c
 
 
 def _best(rows, lo, hi):
@@ -271,6 +386,9 @@ def evaluate(bars, interval, cost=None, families=None, folds=FOLDS, oos_fraction
             fold_rows.append({"start": edges[k], "label": label(fam, p), "n": s["n"], "avg_r": s["avg_r"]})
         oos_s = summarize(oos_t)
         p, is_s = _best(rows, t_from, math.inf)
+        # random entries over the OOS bars only (same market period); skipped when the gate is already lost
+        plc = (placebo(oos_t, bars[max(0, first - 20):], iv_s, cost)
+               if oos_s["n"] >= MIN_TRADES and (oos_s["avg_r"] or 0) > 0 else None)
         regimes = {}
         for g in ("trend", "range"):
             sub = [t for t in oos_t if t["regime"] == g]
@@ -281,7 +399,8 @@ def evaluate(bars, interval, cost=None, families=None, folds=FOLDS, oos_fraction
         oos_all = [x for x in oos_all if x is not None]
         out["families"].append({
             "family": fam, "name": FAMILIES[fam][1], "params": p, "label": label(fam, p), "is": is_s, "oos": oos_s,
-            "oos_regime": regimes, "verdict": verdict(is_s, oos_s), "folds": fold_rows,
+            "oos_regime": regimes, "verdict": verdict(is_s, oos_s, plc), "folds": fold_rows,
+            "placebo": plc, "reasons": reasons(is_s, oos_s, plc),
             # how many different parameter sets the windows picked: 1 = stable, = folds = the choice is noise
             "stability": len({f["label"] for f in fold_rows}),
             # average OOS over ALL parameter sets: if only the chosen one is good, it was probably luck
@@ -290,12 +409,17 @@ def evaluate(bars, interval, cost=None, families=None, folds=FOLDS, oos_fraction
     return out
 
 
-def forward(bars, interval, family, params, since, cost):
-    """Trades of a frozen parameter set that started after `since` (forward test on new bars)."""
+def forward_trades(bars, interval, family, params, since, cost):
+    """Trades of a frozen parameter set that started after `since` (the last, forming bar is dropped)."""
     bars = bars[:-1]
     iv_s = interval_seconds(interval) or 300
     er = efficiency_ratio([b["close"] for b in bars])
-    tr = [t for t in run_config(bars, iv_s, family, params, cost, er) if t["t0"] >= since]
+    return [t for t in run_config(bars, iv_s, family, params, cost, er) if t["t0"] >= since]
+
+
+def forward(bars, interval, family, params, since, cost):
+    """Forward test on new bars: (stats, open trades)."""
+    tr = forward_trades(bars, interval, family, params, since, cost)
     return summarize(tr), sum(t["reason"] == "open" for t in tr)
 
 

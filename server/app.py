@@ -55,6 +55,7 @@ from .studywatch import RepaintChecks, fetch_history
 from . import pinebt
 from . import sigclass
 from . import pit as pit_mod
+from . import trials as trials_mod
 from . import pro as pro_mod
 
 from tradingview_ws import options as tv_options  # noqa: E402
@@ -71,7 +72,9 @@ alert_engine = AlertEngine(os.path.join(DATA, "alerts.json"), lambda: get_user()
 drawing_store = JsonStore(os.path.join(DATA, "drawings.json"), {})
 iv_history = IVHistory()
 monitor = Monitor(JsonStore(os.path.join(DATA, "lab.json"), {}), sigstats.fetch_bars, canary_mod.run,
-                  lambda: signal_bus.log.list(2000), send_external, broadcast)
+                  lambda: signal_bus.log.list(2000), send_external, broadcast,
+                  journal=os.path.join(DATA, "lab_journal.jsonl"))
+trial_log = trials_mod.TrialLog(JsonStore(os.path.join(DATA, "bt_trials.json"), {}))
 repaint_checks = RepaintChecks(broadcast, os.path.join(DATA, "repaint_checks.json"), send_external)
 alert_engine.repaint_gate = repaint_checks.gate  # no trade signals from an indicator that repaints
 
@@ -499,6 +502,7 @@ class PineBacktestIn(BaseModel):
     verify_window: int = 100     # last N closed bars checked point in time (both kinds of repaint)
     verify_older: int = 50       # + up to N older history signals (signals made up afterwards)
     mode: str = "backtest"       # backtest: the rule | scan: every buy / sell signal plot alone, ranked
+    robust: bool = False         # also recompute the indicator with each numeric input 20% lower / higher
 
 
 _bt_jobs = {}
@@ -510,8 +514,40 @@ def _bt_update(job, **kw):
     broadcast({"type": "pinebt", "job": {k: v for k, v in job.items() if k != "cancel"}})
 
 
+def _rule_label(rule, risk):
+    parts = [f"{role} #{c['col']} {c['op']}" + (f" {c.get('ref')}" if c.get("op") != "signal" else "")
+             for role, c in (rule or {}).items() if c]
+    if risk and risk.get("sl_mode", "none") != "none":
+        parts.append(f"sl {risk['sl_mode']} {risk.get('sl')} tp {risk.get('tp_mode')} {risk.get('tp')}")
+    return ", ".join(parts)
+
+
+ROBUST_INPUTS = 4      # numeric inputs moved -> up to 8 extra TradingView runs
+
+
+def _input_neighbours(job, symbol, iv, study, body):
+    """The indicator recomputed with each numeric input 20% lower / higher (pinebt.input_neighbours)."""
+    sid, sign = session_cookies()
+    meta = pine.script_meta(study["id"], study.get("version"), sid, sign)
+    nbs = pinebt.input_neighbours(pine.inputs_list(meta), study.get("inputs") or {}, ROBUST_INPUTS)
+    out = []
+    _bt_update(job, stage="robust", done=0, total=len(nbs))
+    for i, nb in enumerate(nbs):
+        if job["cancel"]:
+            break
+        try:
+            rows, bars, _ = fetch_history(symbol, iv, {**study, "inputs": nb["inputs"]}, meta=meta,
+                                          candles=max(300, min(int(body.bars), 5000)), timeout=120, settle=4.0)
+            out.append({"label": nb["label"], "id": nb["id"], "rows": rows, "bars": bars})
+        except Exception as e:
+            out.append({"label": nb["label"], "id": nb["id"], "error": str(e)[:200]})
+        _bt_update(job, done=i + 1, total=len(nbs))
+    return out
+
+
 def _bt_run(job, body, study, rule, risk):
     symbol, iv, h = job["symbol"], body.interval, study_hash(study)
+    fam = trials_mod.family_key(study, symbol, iv)
     try:
         _bt_update(job, stage="history")
         rows, bars, spec = fetch_history(symbol, iv, study, candles=max(300, min(int(body.bars), 5000)),
@@ -530,8 +566,19 @@ def _bt_run(job, body, study, rule, risk):
                 recs, pit_info = pit_mod.point_in_time(
                     pit_store, symbol, iv, study, window + older,
                     progress=lambda d, n: _bt_update(job, done=d, total=n), cancel=lambda: job["cancel"])
-            out = pinebt.scan(bars, rows, iv, spec["plots"], risk=risk, pit=recs, **cost_kw)
-            out.update(mode="scan", symbol=symbol, name=spec.get("title") or "", pit=pit_info)
+            var = {}
+
+            def count(traded):
+                var.update({(c, sd): trials_mod.signal_variant(study, c, sd, risk) for c, sd in traded})
+                return trial_log.count(fam, var.values())
+
+            out = pinebt.scan(bars, rows, iv, spec["plots"], risk=risk, pit=recs, trials=count, **cost_kw)
+            for x in out["signals"]:
+                if (x["col"], x["side"]) in var:
+                    trial_log.record(fam, var[(x["col"], x["side"])], "signal", f"{x['side']} #{x['col']} {x['title']}",
+                                     x["verdict"], x["stats"]["n"], x["stats"]["avg_r"])
+            out.update(mode="scan", symbol=symbol, name=spec.get("title") or "", pit=pit_info,
+                       trial_log=_trial_brief(fam))
             _bt_update(job, state="done", stage=None, result=out)
             return
         if n_win or n_old:
@@ -551,15 +598,31 @@ def _bt_run(job, body, study, rule, risk):
             sg = it["signal"]
             if (sg.get("source") or {}).get("alert_id") in ids and sg.get("bar_time") and not sg.get("test"):
                 live.append((int(sg["bar_time"]), sg["action"]))
+        input_runs = _input_neighbours(job, symbol, iv, study, body) if body.robust else None
+        variant = trials_mod.backtest_variant(study, rule, risk)
         out = pinebt.run(bars, rows, iv, rule, risk, **cost_kw,
                          repaint=pinebt.repaint_for_rule(checks[0] if checks else None, rule, risk),
-                         live=live, pit=recs, window=window)
+                         live=live, pit=recs, window=window, trials=trial_log.count(fam, [variant]),
+                         input_runs=input_runs)
+        main = out["fills"]["next_open"]
+        trial_log.record(fam, variant, "backtest", _rule_label(rule, risk), out["verdict"], main["n"], main["avg_r"])
         out.update(mode="backtest", symbol=symbol, name=spec.get("title") or "", rule=rule, risk=risk, pit=pit_info,
-                   repaint_check=checks[0]["id"] if checks else None, live_alerts=len(ids))
+                   repaint_check=checks[0]["id"] if checks else None, live_alerts=len(ids), trial_log=_trial_brief(fam))
         _bt_update(job, state="done", stage=None, result=out)
     except Exception as e:
         log.warning("pine backtest %s failed: %s", job["id"], e)
         _bt_update(job, state="error", stage=None, error=str(e)[:300])
+
+
+def _trial_brief(fam):
+    s = trial_log.summary(fam)
+    return {"variants": s["variants"], "runs": s["runs"], "since": s["since"]}
+
+
+@app.get("/api/pinebt/trials")
+def pine_trials(symbol: str, interval: str, id: str):
+    """Every variant of one indicator backtested on one chart (server/trials.py), newest first."""
+    return trial_log.summary(trials_mod.family_key({"id": id}, symbol.upper(), interval))
 
 
 @app.post("/api/pinebt")

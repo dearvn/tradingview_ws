@@ -100,7 +100,9 @@ export type LabStats = { n: number; avg_r: number | null; sum_r: number | null; 
 export type LabVerdict = "candidate" | "unproven" | "reject" | "insufficient";
 export type LabFamily = { family: string; name: string; params: Record<string, number | null>; label: string;
   is: LabStats; oos: LabStats; oos_regime: Record<string, { n: number; avg_r: number | null; win_rate: number | null }>;
-  verdict: LabVerdict; oos_all_avg_r: number | null;
+  verdict: LabVerdict; oos_all_avg_r: number | null; placebo?: BtPlacebo | null;
+  /** gates it failed (empty for a candidate) */
+  reasons?: { code: "few_trades" | "loses" | "ci_includes_0" | "in_sample_loses" | "placebo"; [k: string]: unknown }[];
   folds?: { start: number; label: string; n: number; avg_r: number | null }[]; stability?: number };
 export type LabResult = { interval: string; bars: number; from: number; split: number; to: number; tick: number; cost: number;
   cost_src?: string; folds?: number;
@@ -114,6 +116,9 @@ export type LabState = {
   health: { canary?: { ok: boolean; failed: string[] } | null; problems?: string[];
     signals_24h?: { signals: number; blocked: number; filled: number; no_report: number } };
   log: { at: number; text: string }[];
+  /** forward trades after each past decision, pooled by verdict: do the gates separate anything? */
+  scorecard?: { at: number; from: number; groups: Record<LabVerdict, LabStats & { decisions: number; open: number }> } | null;
+  tested?: { at: number; families: number; by_verdict: Record<LabVerdict, number> };
 };
 export type SignalSettings = {
   enabled: boolean; accepted_at: number | null; webhook: string | null; has_secret: boolean; secret_hint: string | null;
@@ -163,8 +168,18 @@ export type RepaintCheck = {
 /** Backtest of a Pine indicator on TradingView history (server/pinebt.py). */
 export type BtStats = { n: number; avg_r: number | null; avg_r_gross: number | null; sum_r: number | null; win_rate: number | null;
   profit_factor: number | null; max_dd_r: number | null; ci: [number | null, number | null]; avg_bars: number | null; ambiguous: number };
-export type BtWarning = { code: "repaint_unchecked" | "repaints" | "repaint_values" | "intrabar" | "live_mismatch" | "fill" | "cost" | "same_bar" | "unstable" | "few_trades" | "blocked" | "pit_repaint" | "pit_drift";
+export type BtWarning = { code: "repaint_unchecked" | "repaints" | "repaint_values" | "intrabar" | "live_mismatch" | "fill" | "cost" | "same_bar" | "unstable" | "few_trades" | "blocked" | "pit_repaint" | "pit_drift" | "placebo" | "trials" | "fragile";
   [k: string]: unknown };
+/** The same trades entered at random bars (server/pinebt.placebo): p = chance random entries do as well. */
+export type BtPlacebo = { runs: number; avg_r: number; win_rate: number; p95: number; real: number; p: number };
+/** Variants of one indicator backtested on one chart (server/trials.py). */
+export type BtTrialLog = { variants: number; runs: number; since: number | null };
+export type BtTrial = { first: number; last: number; runs: number; kind: "backtest" | "signal"; label: string;
+  verdict: string | null; n: number | null; avg_r: number | null };
+/** Neighbours of the tested variant (server/pinebt.robustness): stop / target ±20%, numeric inputs ±20%. */
+export type BtRobustGroup = { tested: number; share_positive: number; median_avg_r: number; fragile: boolean };
+export type BtRobustness = { neighbours: { kind: "exit" | "input"; label: string; n: number; avg_r: number | null; error?: string }[];
+  groups: Partial<Record<"exit" | "input", BtRobustGroup>>; tested: number; fragile: boolean; worst: "exit" | "input" | null };
 export type BtCond = { col: number; op: "signal" | "cross" | "cross_up" | "cross_down"; ref?: "close" | "value"; value?: number; title?: string };
 export type BtRule = { long?: BtCond | null; short?: BtCond | null; exit_long?: BtCond | null; exit_short?: BtCond | null };
 export type Backtest = {
@@ -175,7 +190,10 @@ export type Backtest = {
   repaint: "unchecked" | "pending" | "clean" | "intrabar" | "values" | "repaints"; repaint_check: string | null; live_alerts: number;
   reconcile: { from: number; to: number; live: number; history: number; matched: number; n_live_only: number; n_history_only: number;
     live_only: [number, string][]; history_only: [number, string][] } | null;
-  verdict: "promising" | "unproven" | "no_edge" | "insufficient" | "repaints"; warnings: BtWarning[];
+  verdict: "promising" | "unproven" | "no_edge" | "insufficient" | "repaints"; warnings: BtWarning[]; placebo: BtPlacebo | null;
+  /** k = distinct variants tried on this chart (this one included); ci = interval at alpha = 0.05 / k */
+  trials: { k: number; alpha: number; ci: [number | null, number | null] | null }; trial_log?: BtTrialLog;
+  robustness: BtRobustness | null;
   trades: { side: string; entry: number; exit: number | null; t0: number; t1: number | null; reason: string; r: number | null; sl: number | null; tp: number | null }[];
   equity: [number, number][];
   /** history vs what the chart showed at each checked bar's close (server/pit.py) */
@@ -185,14 +203,14 @@ export type Backtest = {
   pit: { fetched: number; cached: number; asked: number; capped: number } | null;
 };
 export type BtScanSignal = { col: number; title: string; text: string; kind: string; side: "buy" | "sell"; why: string[];
-  stats: BtStats & { ci_adj: [number | null, number | null] }; halves: (number | null)[]; blocked: number;
+  stats: BtStats & { ci_adj: [number | null, number | null] }; halves: (number | null)[]; blocked: number; placebo: BtPlacebo | null;
   verified: { checked: number; confirmed: number; only_history: number; only_pit: number } | null;
   verdict: "promising" | "unproven" | "no_edge" | "insufficient" | "repaints" | "silent" };
 export type BtScan = { mode: "scan"; symbol: string; name: string; interval: string; bars: number; from: number; to: number;
   cost: number; cost_src: string; tested: number; candidates: number; alpha: number; hold: number; k_atr: number; tp_r: number;
-  own_risk: boolean; signals: BtScanSignal[]; pit: Backtest["pit"] };
+  own_risk: boolean; signals: BtScanSignal[]; pit: Backtest["pit"]; trials: number; trial_log?: BtTrialLog };
 export type SignalGuess = { col: number; side: "buy" | "sell" | "exit" | null; score: number; why: string[] };
-export type BtJob = { id: string; symbol: string; interval: string; state: "running" | "done" | "error"; stage: "history" | "verify" | null;
+export type BtJob = { id: string; symbol: string; interval: string; state: "running" | "done" | "error"; stage: "history" | "verify" | "robust" | null;
   done: number; total: number; started: number; result: Backtest | BtScan | null; error: string | null; name?: string };
 /** A member of an invite-only script. expiration null = never expires. */
 export type Member = { username: string; userpic: string | null; created: string | null; expiration: string | null };
@@ -328,10 +346,12 @@ export const api = {
   startRepaint: (b: { symbol: string; interval: string; study: StudyRef | RepaintCheck["study"]; name: string; bars: number }) =>
     send<RepaintCheck>("POST", "/api/repaint", { ...b, study: { id: b.study.id, version: b.study.version, inputs: b.study.inputs } }),
   pineBacktest: (b: { symbol: string; interval: string; study: StudyRef; rule: BtRule; risk?: Risk | null; bars?: number;
-    verify_window?: number; verify_older?: number; mode?: "backtest" | "scan" }) =>
+    verify_window?: number; verify_older?: number; mode?: "backtest" | "scan"; robust?: boolean }) =>
     send<BtJob>("POST", "/api/pinebt", { ...b, study: { id: b.study.id, version: b.study.version, inputs: b.study.inputs } }),
   classifyPlots: (plots: StudyPlot[]) =>
     send<{ plots: SignalGuess[]; suggest: { long: number | null; short: number | null } }>("POST", "/api/pinebt/classify", { plots }),
+  pineTrials: (symbol: string, interval: string, id: string) =>
+    getJson<BtTrialLog & { family: string; recent: BtTrial[] }>(`/api/pinebt/trials?${new URLSearchParams({ symbol, interval, id })}`),
   pineBacktestJob: (id: string) => getJson<BtJob>(`/api/pinebt/${id}`),
   cancelPineBacktest: (id: string) => send<{ ok: boolean }>("DELETE", `/api/pinebt/${id}`),
   removeRepaint: (id: string) => send<{ ok: boolean }>("DELETE", `/api/repaint/${id}`),

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, stream, type Alert, type LabFamily, type LabState, type LabStats } from "./api";
+import { api, stream, type Alert, type LabFamily, type LabState, type LabStats, type LabVerdict } from "./api";
 import { t } from "./i18n";
 
 const VERDICT: Record<string, string> = {
@@ -7,8 +7,8 @@ const VERDICT: Record<string, string> = {
   testing: "forward testing", passed: "passed", failed: "failed",
 };
 const VERDICT_TIP: Record<string, string> = {
-  candidate: "Out-of-sample average R is above 0 with 95% confidence: now forward-tested on new bars",
-  unproven: "Positive out-of-sample, but the 95% interval includes 0: could be luck",
+  candidate: "Out-of-sample average R is above 0 with 95% confidence and random entries with the same exits do clearly worse: now forward-tested on new bars",
+  unproven: "Positive out-of-sample, but the 95% interval includes 0 or random entries with the same exits do about as well: could be luck",
   reject: "Lost money out of sample after costs",
   insufficient: "Fewer than 20 out-of-sample trades: no conclusion",
   testing: "Frozen parameters, counting only trades on bars after it became a candidate",
@@ -26,8 +26,51 @@ function Stat({ s }: { s: LabStats }) {
   return <>{s.n} · <b className={s.avg_r > 0 ? "pos" : "neg"}>{f2(s.avg_r)}R</b></>;
 }
 
-function Badge({ v }: { v: string }) {
-  return <span className={`verdict v-${v}`} title={t(VERDICT_TIP[v] ?? "")}>{t(VERDICT[v] ?? v)}</span>;
+function Badge({ v, why }: { v: string; why?: string[] }) {
+  const tip = [t(VERDICT_TIP[v] ?? ""), ...(why ?? []).map((x) => "✗ " + x)].join("\n");
+  return <span className={`verdict v-${v}`} title={tip}>{t(VERDICT[v] ?? v)}</span>;
+}
+
+type Reason = NonNullable<LabFamily["reasons"]>[number];
+const num = (x: unknown) => (typeof x === "number" ? x : null);
+
+/** Why a family is not a candidate, one line per failed gate. */
+function reasonText(r: Reason): string {
+  switch (r.code) {
+    case "few_trades": return t("{n} out-of-sample trades, {min} needed", { n: String(r.n), min: String(r.min) });
+    case "loses": return t("Out-of-sample average {x}R after costs", { x: f2(num(r.avg_r)) });
+    case "ci_includes_0": return t("95% interval {a} … {b} includes 0", { a: f2(num(r.lo)), b: f2(num(r.hi)) });
+    case "in_sample_loses": return t("Loses even in sample");
+    case "placebo": return t("Random entries with the same exits: {b}R vs {a}R (p = {p})", { a: f2(num(r.real)), b: f2(num(r.placebo)), p: (num(r.p) ?? 0).toFixed(3) });
+  }
+  return r.code;
+}
+
+const SCORE_ORDER: LabVerdict[] = ["candidate", "unproven", "reject", "insufficient"];
+
+function Scorecard({ sc }: { sc: NonNullable<LabState["scorecard"]> }) {
+  const rows = SCORE_ORDER.filter((g) => sc.groups[g]?.decisions);
+  if (!rows.length) return null;
+  return (
+    <>
+      <h4 title={t("Every verdict is logged (data/lab_journal.jsonl). Here: what each group did on bars AFTER the decision. If rejected strategies do as well as candidates, the gates are not separating anything.")}>
+        {t("Scorecard of the gates")}</h4>
+      <table className="lab-table">
+        <thead><tr><th>{t("Verdict then")}</th><th>{t("Decisions")}</th><th>{t("Forward trades")}</th><th>{t("Win")}</th><th>95%</th></tr></thead>
+        <tbody>{rows.map((g) => {
+          const s = sc.groups[g];
+          return (
+            <tr key={g}>
+              <td><Badge v={g} /></td><td>{s.decisions}</td>
+              <td><Stat s={s} />{s.open ? <span className="muted"> +{s.open} {t("open")}</span> : null}</td>
+              <td>{s.win_rate == null ? "–" : `${Math.round(s.win_rate * 100)}%`}</td>
+              <td className="muted">{s.n ? `${f2(s.ci[0])} … ${f2(s.ci[1])}` : "–"}</td>
+            </tr>);
+        })}</tbody>
+      </table>
+      <div className="muted small">{t("Since {d}. Young decisions have few trades: judge after weeks, not days.", { d: day(sc.from) })}</div>
+    </>
+  );
 }
 
 const norm = (p: object) => JSON.stringify(Object.entries(p).filter(([, v]) => v != null).sort());
@@ -56,7 +99,10 @@ function FamilyRow({ f, sym, iv, live }: { f: LabFamily; sym: string; iv: string
         {f.stability != null ? `${f.stability}/${f.folds?.length}` : "–"}</td>
       <td title={t("Out-of-sample average R of ALL parameter sets of this family: if only the chosen one is good, it was probably luck")}>{f2(f.oos_all_avg_r)}</td>
       <td>{reg("trend")}</td><td>{reg("range")}</td>
-      <td><Badge v={f.verdict} /></td>
+      <td title={f.placebo ? t("Random entries with the same exits: {b}R vs {a}R (p = {p})", { a: f2(f.placebo.real), b: f2(f.placebo.avg_r), p: f.placebo.p.toFixed(3) })
+        : t("Only measured when out of sample is positive with enough trades")}
+        className={!f.placebo ? "muted" : f.placebo.p <= 0.05 ? "pos" : "neg"}>{f.placebo ? f2(f.placebo.avg_r) : "–"}</td>
+      <td><Badge v={f.verdict} why={(f.reasons ?? []).map(reasonText)} /></td>
       <td>{f.verdict === "candidate" ? <LiveButton live={live} sym={sym} iv={iv} fam={f.family} params={f.params} /> : null}</td>
     </tr>
   );
@@ -133,6 +179,8 @@ export function LabPanel({ onClose, onSymbol }: { onClose: () => void; onSymbol:
           </table>
         )}
 
+        {st.scorecard && <Scorecard sc={st.scorecard} />}
+
         <h4>{t("Health")}</h4>
         {problems.length === 0 ? <div className="small pos">{st.last_run ? t("All checks OK") : "–"}</div>
           : problems.map((p, i) => <div key={i} className="warn small">⚠ {p}</div>)}
@@ -155,7 +203,8 @@ export function LabPanel({ onClose, onSymbol }: { onClose: () => void; onSymbol:
                   <thead><tr><th>{t("Parameters for live use")}</th><th title={t("trades · average R of the final parameters on all bars (fitted, optimistic)")}>{t("In sample")}</th>
                     <th title={t("trades · average R of the walk-forward windows: each window traded with parameters chosen before it")}>{t("Out of sample")}</th><th>95%</th><th>PF</th>
                     <th title={t("Different parameter sets the walk-forward windows picked (hover a row for each window). 1 = stable; one per window = the choice is noise")}>{t("Stable")}</th>
-                    <th>{t("All sets")}</th><th>{t("Trend")}</th><th>{t("Range")}</th><th /><th /></tr></thead>
+                    <th>{t("All sets")}</th><th>{t("Trend")}</th><th>{t("Range")}</th>
+                    <th title={t("Average R of the same out-of-sample trades entered at random bars: the signal must beat it")}>{t("Random")}</th><th /><th /></tr></thead>
                   <tbody>{r.families.map((f) => <FamilyRow key={f.family} f={f} sym={w.symbol} iv={w.interval} live={live} />)}</tbody>
                 </table>
               )}

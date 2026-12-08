@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, stream, type Backtest, type BtJob, type BtScan, type BtScanSignal, type SignalGuess, type BtCond, type BtRule, type BtStats, type BtWarning, type Risk, type StudyRef, type StudySpec } from "./api";
+import { api, stream, type Backtest, type BtJob, type BtScan, type BtScanSignal, type SignalGuess, type BtCond, type BtPlacebo, type BtRobustness, type BtRule, type BtTrial, type BtTrialLog, type BtStats, type BtWarning, type Risk, type StudyRef, type StudySpec } from "./api";
 import { ivLabel } from "./chart/types";
 import { t } from "./i18n";
 import { EMPTY_RISK, RiskEditor } from "./RiskEditor";
@@ -9,8 +9,8 @@ type Role = keyof BtRule;
 const ROLES: [Role, string][] = [["long", "Buy when"], ["short", "Sell when"], ["exit_long", "Close long when"], ["exit_short", "Close short when"]];
 
 const VERDICT: Record<Backtest["verdict"], [string, string, string]> = {
-  promising: ["ok", "Promising", "Positive after costs with next-open fills, the 95% interval is above 0 and both halves of the history agree. Forward-test it before risking money."],
-  unproven: ["warn", "Unproven", "Positive on average, but the 95% interval includes 0 or the two halves disagree: this could be luck."],
+  promising: ["ok", "Promising", "Positive after costs with next-open fills, the 95% interval is above 0, both halves of the history agree and random entries with the same exits do clearly worse. Forward-test it before risking money."],
+  unproven: ["warn", "Unproven", "Positive on average, but the interval includes 0 (widened for every variant you tried on this chart), the two halves disagree or random entries with the same exits do about as well: this could be luck or the market, not the signal."],
   no_edge: ["bad", "No edge", "Loses on average after costs with realistic fills."],
   insufficient: ["warn", "Too few trades", "Not enough trades to tell an edge from luck."],
   repaints: ["bad", "Repaints", "This indicator shows different signals in history than it did live, so this backtest is not what you would have traded."],
@@ -38,9 +38,72 @@ function warningText(w: BtWarning): string {
     case "few_trades": return t("Only {n} trades (want {min}+).", { n: String(w.n), min: String(w.min) });
     case "pit_repaint": return t("Point in time: {a} signal(s) in history were NOT on the chart at their bar's close (made up later), {b} were there and are gone now. Over {n} checked bars.", { a: String(w.only_history), b: String(w.only_pit), n: String(w.checked) });
     case "pit_drift": return t("{n} of {m} checked bars show a different value now than at the close for a plot your rule or stop uses.", { n: String(w.count), m: String(w.checked) });
+    case "placebo": return t("Random entries with the same side, stop, target and holding time average {b} vs your {a} (p = {p}): the result comes from the exits or the market's drift, not from when the signal fires.", { a: r2(w.real as number), b: r2(w.placebo as number), p: pv(w.p as number) });
+    case "trials": return t("You have tried {k} variants of this indicator on this chart. Allowing for that many tries, the interval is {lo} … {hi}: this result is within what the best of {k} random tries would show.", { k: String(w.k), lo: r2(w.lo as number), hi: r2(w.hi as number) });
+    case "fragile": return t(w.kind === "input"
+      ? "Moving the indicator's inputs 20% gives {m} on average (median) vs {c} here, {s} of the variants positive: a lone peak, the edge is in this exact setting, not in the idea."
+      : "Moving the stop / target 20% gives {m} on average (median) vs {c} here, {s} of the variants positive: a lone peak, the edge is in these exact exits, not in the signal.",
+      { m: r2(w.median as number), c: r2(w.center as number), s: pct(w.share as number) });
     case "blocked": return t("{n} of {of} entries were skipped because the stop / target landed on the wrong side of the price — live alerts block them the same way. Pick another stop.", { n: String(w.count), of: String(w.of) });
   }
   return w.code;
+}
+
+const pv = (p: number) => (p < 0.001 ? "<0.001" : p.toFixed(3));
+
+function Placebo({ p, alpha }: { p: BtPlacebo; alpha: number }) {
+  const ok = p.p <= alpha;
+  return (
+    <p className="small">
+      <span className={ok ? "up" : "dn"}>{ok ? "✓" : "✗"}</span>{" "}
+      {t("Random entries, same exits ({n} runs): win {w}, avg {b} (95% of runs below {hi}) vs yours {a}. p = {p}", {
+        n: String(p.runs), w: pct(p.win_rate), b: r2(p.avg_r), hi: r2(p.p95), a: r2(p.real), p: pv(p.p) })}
+    </p>
+  );
+}
+
+/** "Variant k of this indicator on this chart" + the list of earlier tries on demand. */
+function Tries({ log, symbol, interval, id }: { log?: BtTrialLog; symbol: string; interval: string; id: string }) {
+  const [list, setList] = useState<BtTrial[] | null>(null);
+  if (!log || !log.variants) return null;
+  const open = () => { if (list) setList(null); else api.pineTrials(symbol, interval, id).then((x) => setList(x.recent)).catch(() => setList([])); };
+  return (
+    <div className="small">
+      <span className={log.variants > 1 ? "warn" : "muted"}>
+        {t("{n} variants of this indicator tried on this chart since {d} ({r} runs). Each one makes a lucky result more likely, so the bar is raised for all of them.",
+          { n: String(log.variants), d: log.since ? day(log.since) : "–", r: String(log.runs) })}</span>
+      {" "}<button className="link" onClick={open}>{list ? t("Hide") : t("Show tries")}</button>
+      {list && <table className="repaint-table bt-table">
+        <thead><tr><th>{t("Last run")}</th><th>{t("Variant")}</th><th>{t("Runs")}</th><th>{t("Trades")}</th><th>{t("Avg")}</th><th /></tr></thead>
+        <tbody>{list.map((x, i) => (
+          <tr key={i}><td className="muted">{when(x.last)}</td><td>{x.label || "–"}</td><td>{x.runs}</td><td>{x.n ?? "–"}</td>
+            <td className={(x.avg_r ?? 0) > 0 ? "up" : "dn"}>{r2(x.avg_r)}</td><td className="muted">{x.verdict ? t(x.verdict) : ""}</td></tr>))}</tbody>
+      </table>}
+    </div>
+  );
+}
+
+function Robust({ rob, center }: { rob: BtRobustness; center: number | null }) {
+  const head = (k: "exit" | "input") => {
+    const g = rob.groups[k];
+    if (!g) return null;
+    return (
+      <span className={g.fragile ? "dn" : "up"}>{g.fragile ? "✗ " : "✓ "}
+        {t(k === "exit" ? "Stop / target ±20%" : "Inputs ±20%")}: {t("{s} positive, median {m} vs {c}", { s: pct(g.share_positive), m: r2(g.median_avg_r), c: r2(center) })}
+      </span>
+    );
+  };
+  return (
+    <details className="small">
+      <summary>{t("Neighbours")}: {head("exit")}{rob.groups.input && <> · {head("input")}</>}</summary>
+      <table className="repaint-table bt-table">
+        <thead><tr><th>{t("Variant")}</th><th>{t("Trades")}</th><th>{t("Avg")}</th></tr></thead>
+        <tbody>{rob.neighbours.map((x, i) => (
+          <tr key={i}><td>{x.label}</td><td>{x.error ? <span className="muted" title={x.error}>{t("failed")}</span> : x.n}</td>
+            <td className={(x.avg_r ?? 0) > 0 ? "up" : "dn"}>{r2(x.avg_r)}</td></tr>))}</tbody>
+      </table>
+    </details>
+  );
 }
 
 function Equity({ pts }: { pts: [number, number][] }) {
@@ -88,7 +151,7 @@ const SCAN_VERDICT: Record<BtScanSignal["verdict"], [string, string]> = {
   insufficient: ["", "Too few trades"], repaints: ["bad", "Repaints"], silent: ["", "Never fired"],
 };
 
-function ScanResult({ r, onUse }: { r: BtScan; onUse: (x: BtScanSignal) => void }) {
+function ScanResult({ r, onUse, symbol, studyId }: { r: BtScan; onUse: (x: BtScanSignal) => void; symbol: string; studyId: string }) {
   const [all, setAll] = useState(false);
   const fired = r.signals.filter((x) => x.verdict !== "silent"), silent = r.signals.length - fired.length;
   const shown = all ? r.signals : fired;
@@ -96,10 +159,11 @@ function ScanResult({ r, onUse }: { r: BtScan; onUse: (x: BtScanSignal) => void 
     <div className="bt-result">
       <span className="muted small">
         {day(r.from)} → {day(r.to)} · {t("{n} bars", { n: r.bars })} · {t("cost {c} per trade ({src})", { c: String(+r.cost.toPrecision(4)), src: r.cost_src })}
-        {" · "}{t("{n} signals traded, interval {p}% each", { n: String(r.tested), p: String(+(100 - r.alpha * 100).toFixed(2)) })}
+        {" · "}{t("{n} signals traded, interval {p}% each", { n: String(r.tested), p: String(+(100 - r.alpha * 100).toFixed(3)) })}
       </span>
+      <Tries log={r.trial_log} symbol={symbol} interval={r.interval} id={studyId} />
       <table className="repaint-table bt-table bt-scan">
-        <thead><tr><th></th><th>{t("Signal")}</th><th>{t("Trades")}</th><th>{t("Win")}</th><th>{t("Avg")}</th><th>{t("Interval")}</th><th>{t("Halves")}</th><th>{t("At close")}</th><th></th></tr></thead>
+        <thead><tr><th></th><th>{t("Signal")}</th><th>{t("Trades")}</th><th>{t("Win")}</th><th>{t("Avg")}</th><th>{t("Interval")}</th><th>{t("Halves")}</th><th title={t("Average R of random entries with the same exits; p = chance they do as well")}>{t("Random")}</th><th>{t("At close")}</th><th></th></tr></thead>
         <tbody>{shown.map((x) => {
           const [cls, label] = SCAN_VERDICT[x.verdict], s = x.stats, ci = s.ci_adj;
           const vf = x.verified;
@@ -111,6 +175,9 @@ function ScanResult({ r, onUse }: { r: BtScan; onUse: (x: BtScanSignal) => void 
               <td className={(s.avg_r ?? 0) > 0 ? "up" : "dn"}>{r2(s.avg_r)}</td>
               <td className="muted">{ci[0] == null ? "–" : `${r2(ci[0])} … ${r2(ci[1])}`}</td>
               <td className="muted">{x.halves.map(r2).join(" / ")}</td>
+              <td className={!x.placebo ? "muted" : x.placebo.p <= r.alpha ? "up" : "dn"}
+                title={x.placebo ? `p = ${pv(x.placebo.p)}` : t("Only measured when the signal is positive with enough trades")}>
+                {x.placebo ? r2(x.placebo.avg_r) : "–"}</td>
               <td>{!vf || !vf.checked ? <span className="muted">–</span>
                 : vf.only_history + vf.only_pit ? <span className="dn" title={t("{a} made up later, {b} erased later", { a: String(vf.only_history), b: String(vf.only_pit) })}>✗ {vf.only_history + vf.only_pit}</span>
                 : <span className="up" title={t("{c} signals confirmed at the close", { c: String(vf.confirmed) })}>✓ {vf.confirmed}</span>}</td>
@@ -154,6 +221,7 @@ export function BacktestDialog({ symbol, interval, study, spec, onClose }: {
   const [job, setJob] = useState<BtJob | null>(null);
   const [error, setError] = useState("");
   const [mode, setMode] = useState<"backtest" | "scan">("backtest");
+  const [robust, setRobust] = useState(false);
   const [guess, setGuess] = useState<Record<number, SignalGuess>>({});
   const busy = job?.state === "running";
   const out = job?.result ?? null;
@@ -214,7 +282,7 @@ export function BacktestDialog({ symbol, interval, study, spec, onClose }: {
 
   const run = async () => {
     setError("");
-    try { setJob(await api.pineBacktest({ symbol, interval, study, rule, risk, bars, mode, verify_window: win, verify_older: win ? (mode === "scan" ? 10 : 50) : 0 })); }
+    try { setJob(await api.pineBacktest({ symbol, interval, study, rule, risk, bars, mode, robust: mode === "backtest" && robust, verify_window: win, verify_older: win ? (mode === "scan" ? 10 : 50) : 0 })); }
     catch (e) { setError(String((e as Error).message ?? e)); }
   };
 
@@ -257,6 +325,10 @@ export function BacktestDialog({ symbol, interval, study, spec, onClose }: {
               {[50, 100, 200, 300].map((n) => <option key={n} value={n}>{t("last {n} bars at their close", { n })}</option>)}
             </select>
           </div>
+          {mode === "backtest" && <label className="field-row">
+            <input type="checkbox" checked={robust} onChange={(e) => setRobust(e.target.checked)} />
+            <span>{t("Check inputs ±20% (up to 8 more TradingView runs, about 10 s each)")}</span>
+          </label>}
           <p className="muted small">{t("Verify asks TradingView for the indicator as it was at each bar's close (data cut at that bar, nothing after it) and compares with history. About 0.5 s per bar the first time; results are kept, so later runs only check new bars.")}</p>
           <div className="actions">
             <button className="chip on" disabled={busy || (mode === "backtest" && !rule.long && !rule.short)} onClick={run}>
@@ -269,10 +341,12 @@ export function BacktestDialog({ symbol, interval, study, spec, onClose }: {
         {busy && job && <div className="small">
           {job.stage === "verify"
             ? <>{t("Checking bars at their close: {d} / {n}", { d: job.done, n: job.total })}<progress max={job.total || 1} value={job.done} /></>
+            : job.stage === "robust"
+            ? <>{t("Recomputing the indicator with nearby inputs: {d} / {n}", { d: job.done, n: job.total })}<progress max={job.total || 1} value={job.done} /></>
             : <><span className="spinner" />{t("Loading history from TradingView…")}</>}
         </div>}
 
-        {scanRes && <ScanResult r={scanRes} onUse={useSignal} />}
+        {scanRes && <ScanResult r={scanRes} onUse={useSignal} symbol={symbol} studyId={study.id} />}
 
         {res && v && <div className="bt-result">
           <div className="repaint-status">
@@ -280,6 +354,7 @@ export function BacktestDialog({ symbol, interval, study, spec, onClose }: {
             <span className="muted small">{day(res.from)} → {day(res.to)} · {t("{n} bars", { n: res.bars })} · {t("cost {c} per trade ({src})", { c: String(+res.cost.toPrecision(4)), src: res.cost_src })}</span>
           </div>
           <p className="small">{t(v[2])}</p>
+          <Tries log={res.trial_log} symbol={symbol} interval={res.interval} id={study.id} />
           {res.verified && <Verified res={res} />}
           <b className="small">{t("History replay ({from} → {to})", { from: day(res.from), to: day(res.to) })}</b>
           <Equity pts={res.equity} />
@@ -291,6 +366,8 @@ export function BacktestDialog({ symbol, interval, study, spec, onClose }: {
               {res.halves.map((h, i) => <Row key={i} label={i ? t("2nd half") : t("1st half")} s={h} />)}
             </tbody>
           </table>
+          {res.placebo && <Placebo p={res.placebo} alpha={0.05} />}
+          {res.robustness && res.robustness.tested > 0 && <Robust rob={res.robustness} center={res.fills.next_open.avg_r} />}
           {Object.keys(res.regimes).length > 0 && <p className="muted small">
             {Object.entries(res.regimes).map(([g, s]) => `${t(g === "trend" ? "Trending" : "Ranging")}: ${s.n} · ${r2(s.avg_r)} · ${pct(s.win_rate)}`).join("   ")}
           </p>}

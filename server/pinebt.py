@@ -14,6 +14,14 @@ measured here instead of assumed away:
   same bar    a bar that touches both the stop and the target counts as the stop (sigstats.simulate).
   luck        bootstrap 95% interval of the average R, both halves of the history must agree, and at least
               MIN_TRADES trades.
+  placebo     the same trades (side, stop, target, holding time) entered at random bars must do clearly worse
+              (p <= PLACEBO_P): a good win rate the exits alone also give is not the signal's edge.
+  many tries  every variant of the indicator already backtested on this chart (server/trials.py) widens the
+              interval and tightens the placebo test (Bonferroni): the 40th tweak that looks good is not 95%.
+  fragile     the same rule with the stop / target 20% tighter or wider, and (on request) the indicator with
+              each numeric input 20% lower or higher: a real edge is a plateau, a lucky fit is a lone peak that
+              its neighbours do not share (fewer than ROBUST_SHARE of them positive, or their median average R
+              below ROBUST_RATIO of this one).
 
 Signals come from the indicator's own plots with the same conditions as study alerts (studywatch.study_hit),
 evaluated on closed bars only, then replayed like the MT5 EA trades (sigstats.simulate).
@@ -23,8 +31,10 @@ Nothing here places orders or is advice.
 """
 
 import math
+import random
 
 from . import lab, sigstats
+from .lab import PLACEBO_P, PLACEBO_RUNS, placebo  # noqa: F401  (also used by the tests)
 from .signals import compute_levels, interval_seconds, plots_of
 from .studywatch import study_hit, truthy, val
 
@@ -265,7 +275,116 @@ def pit_times(bars, rows, rule, window, older):
     return win, sig[-older:] if older else []
 
 
-def verdict(main, half, repaint, recon, pv=None):
+def trials_info(trades, k):
+    """Interval / placebo level after ``k`` variants tried on this chart (k = 1: the plain 95%)."""
+    k = max(1, int(k or 1))
+    alpha = 0.05 / k
+    closed = [t["r"] for t in trades if t["reason"] != "open" and t["r"] is not None]
+    ci = list(bootstrap_ci_alpha(closed, alpha)) if k > 1 else None
+    return {"k": k, "alpha": round(alpha, 6), "ci": ci}
+
+
+ROBUST_SHARE = 0.6
+ROBUST_RATIO = 0.5
+NEIGHBOUR_STEP = 0.2
+
+
+def _scaled(v, k, integer=False):
+    x = v * k
+    return int(round(x)) if integer else round(x, 10)
+
+
+def exit_neighbours(risk):
+    """Stop / target 20% tighter and wider (3 x 3 grid without the centre); plot-based levels stay as they are."""
+    if not risk:
+        return []
+    ks = (1 - NEIGHBOUR_STEP, 1.0, 1 + NEIGHBOUR_STEP)
+    sl_ks = ks if risk.get("sl_mode") in ("points", "pct") else (1.0,)
+    tp_ks = ks if risk.get("tp_mode") in ("points", "pct", "r") else (1.0,)
+    out = []
+    for a in sl_ks:
+        for b in tp_ks:
+            if a == 1.0 and b == 1.0:
+                continue
+            r = dict(risk)
+            if a != 1.0:
+                r["sl"] = _scaled(risk["sl"], a)
+            if b != 1.0:
+                r["tp"] = _scaled(risk["tp"], b)
+            out.append({"kind": "exit", "label": f"sl x{a:g} tp x{b:g}", "risk": r})
+    return out
+
+
+def input_neighbours(inputs_meta, inputs, limit=4):
+    """Each numeric input of the script 20% lower and higher (integers by at least 1, within min / max).
+
+    inputs_meta: pine.inputs_list(meta); inputs: the user's values (they win over the script's defaults)."""
+    out, used = [], 0
+    for i in inputs_meta:
+        if used >= limit:
+            break
+        typ = i.get("type")
+        if typ not in ("integer", "float") or i.get("options"):
+            continue
+        v = inputs.get(i["id"], i.get("value"))
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v == 0:
+            continue
+        lo, hi = i.get("min"), i.get("max")
+        vals = []
+        for sign in (-1, 1):
+            if typ == "integer":
+                x = int(v) + sign * max(1, int(round(abs(v) * NEIGHBOUR_STEP)))
+            else:
+                x = v * (1 + sign * NEIGHBOUR_STEP)
+                st = i.get("step")
+                x = round(round(x / st) * st, 10) if isinstance(st, (int, float)) and st > 0 else round(x, 10)
+            if (lo is not None and x < lo) or (hi is not None and x > hi) or x == v or (v > 0 and x <= 0):
+                continue
+            vals.append(x)
+        if vals:
+            used += 1
+        for x in vals:
+            out.append({"kind": "input", "label": f"{i.get('name') or i['id']} {v:g} -> {x:g}", "id": i["id"],
+                        "inputs": {**inputs, i["id"]: x}})
+    return out
+
+
+def replay(bars, rows, iv_s, rule, risk, cost):
+    """Next-open history replay of a rule: stats only (a neighbour of the tested variant)."""
+    return stats(trades_net(build_signals(bars, rows, iv_s, rule, risk, "next_open")[0], bars, iv_s, cost))
+
+
+def _group(center, xs):
+    got = [x for x in xs if x.get("avg_r") is not None and x.get("n")]
+    if not got:
+        return None
+    rs = sorted(x["avg_r"] for x in got)
+    med = rs[len(rs) // 2] if len(rs) % 2 else (rs[len(rs) // 2 - 1] + rs[len(rs) // 2]) / 2
+    share = sum(r > 0 for r in rs) / len(rs)
+    return {"tested": len(got), "share_positive": round(share, 3), "median_avg_r": round(med, 3),
+            "fragile": center > 0 and (share < ROBUST_SHARE or med < ROBUST_RATIO * center)}
+
+
+def robustness(center, neighbours):
+    """neighbours: [{kind: exit | input, label, n, avg_r}] (avg_r None when it failed) -> per kind and overall.
+
+    Each kind is judged alone (8 stop / target neighbours must not hide 4 input neighbours that all lose);
+    fragile when any kind is. The overall numbers are those of the weakest kind."""
+    groups = {}
+    if center is not None:
+        for kind in ("exit", "input"):
+            g = _group(center, [x for x in neighbours if x["kind"] == kind])
+            if g:
+                groups[kind] = g
+    worst = min(groups.values(), key=lambda g: (not g["fragile"], g["share_positive"], g["median_avg_r"]), default=None)
+    return {"neighbours": neighbours, "groups": groups, "tested": sum(g["tested"] for g in groups.values()),
+            "share_positive": worst["share_positive"] if worst else None,
+            "median_avg_r": worst["median_avg_r"] if worst else None,
+            "fragile": any(g["fragile"] for g in groups.values()), "worst": next(
+                (k for k, g in groups.items() if g is worst), None)}
+
+
+def verdict(main, half, repaint, recon, pv=None, plc=None, tri=None, rob=None):
     """promising | unproven | no_edge | insufficient | repaints (worst first)."""
     if repaint == "repaints" or (recon and (recon["n_live_only"] or recon["n_history_only"])):
         return "repaints"
@@ -275,13 +394,20 @@ def verdict(main, half, repaint, recon, pv=None):
         return "insufficient"
     if (main["avg_r"] or 0) <= 0:
         return "no_edge"
-    lo = main["ci"][0]
-    if lo is not None and lo > 0 and all((h["avg_r"] or 0) > 0 for h in half):
+    lo, alpha = main["ci"][0], PLACEBO_P
+    if tri and tri["k"] > 1:
+        lo, alpha = tri["ci"][0], tri["alpha"]
+    if (lo is not None and lo > 0 and all((h["avg_r"] or 0) > 0 for h in half) and beats_placebo(plc, alpha)
+            and not (rob and rob["fragile"])):
         return "promising"
     return "unproven"
 
 
-def warnings(by_fill, half, repaint, recon, cost_src, entries=0, blocked=0, pv=None):
+def beats_placebo(plc, alpha):
+    return plc is None or plc["p"] <= alpha
+
+
+def warnings(by_fill, half, repaint, recon, cost_src, entries=0, blocked=0, pv=None, plc=None, tri=None, rob=None):
     """Codes + numbers the UI turns into sentences: why the live result may be worse than this."""
     w = []
     if pv and (pv["only_history"] or pv["only_pit"]):
@@ -313,18 +439,33 @@ def warnings(by_fill, half, repaint, recon, cost_src, entries=0, blocked=0, pv=N
         w.append({"code": "same_bar", "count": n["ambiguous"]})
     if len(half) == 2 and half[0]["n"] and half[1]["n"] and ((half[0]["avg_r"] or 0) > 0) != ((half[1]["avg_r"] or 0) > 0):
         w.append({"code": "unstable", "first": half[0]["avg_r"], "second": half[1]["avg_r"]})
+    if plc and (n["avg_r"] or 0) > 0 and plc["p"] > PLACEBO_P:
+        w.append({"code": "placebo", "real": plc["real"], "placebo": plc["avg_r"], "p": plc["p"]})
+    if tri and tri["k"] > 1 and n["n"] >= MIN_TRADES and (n["avg_r"] or 0) > 0:
+        plain = n["ci"][0] is not None and n["ci"][0] > 0 and beats_placebo(plc, PLACEBO_P)
+        adj = tri["ci"][0] is not None and tri["ci"][0] > 0 and beats_placebo(plc, tri["alpha"])
+        if plain and not adj:      # the only reason it is not "promising" is the number of tries
+            w.append({"code": "trials", "k": tri["k"], "lo": tri["ci"][0], "hi": tri["ci"][1],
+                      "p": plc["p"] if plc else None, "alpha": tri["alpha"]})
+    if rob and rob["fragile"]:
+        g = rob["groups"][rob["worst"]]
+        w.append({"code": "fragile", "kind": rob["worst"], "share": g["share_positive"], "median": g["median_avg_r"],
+                  "center": n["avg_r"], "tested": g["tested"]})
     if n["n"] < MIN_TRADES:
         w.append({"code": "few_trades", "n": n["n"], "min": MIN_TRADES})
     return w
 
 
 def run(bars, rows, interval, rule, risk=None, cost=None, cost_src=None, repaint=None, live=None,
-        pit=None, window=None):
+        pit=None, window=None, trials=1, input_runs=None):
     """Everything above for one (symbol, interval, indicator) -> report dict (``trades`` = next-open fills).
 
     pit / window: point-in-time records ({time: record}) and the bar times of the exact window. Adds
     ``verified``: history vs at-the-close on every checked bar, and on the window a backtest of the signals
-    as they were at the close next to the history replay of the same bars."""
+    as they were at the close next to the history replay of the same bars.
+    trials: distinct variants of this indicator backtested on this chart, this one included (server/trials.py).
+    input_runs: [{label, id, bars, rows} | {label, id, error}] - the indicator recomputed with one input moved
+    (input_neighbours); the stop / target neighbours are replayed here."""
     iv_s = interval_seconds(interval) or 300
     bars = closed_bars(bars)
     if len(bars) < 100:
@@ -344,6 +485,20 @@ def run(bars, rows, interval, rule, risk=None, cost=None, cost_src=None, repaint
             events, blocked = ev, bl
     main = by_fill["next_open"]
     half = halves(trades["next_open"])
+    plc = placebo(trades["next_open"], bars, iv_s, cost)
+    tri = trials_info(trades["next_open"], trials)
+    nb = []
+    for x in exit_neighbours(risk):
+        s = replay(bars, rows, iv_s, rule, x["risk"], cost)
+        nb.append({"kind": "exit", "label": x["label"], "n": s["n"], "avg_r": s["avg_r"]})
+    for x in input_runs or []:
+        if x.get("error"):
+            nb.append({"kind": "input", "label": x["label"], "n": 0, "avg_r": None, "error": x["error"]})
+            continue
+        b2 = closed_bars(x["bars"])
+        s = replay(b2, x["rows"], iv_s, rule, risk, cost)
+        nb.append({"kind": "input", "label": x["label"], "n": s["n"], "avg_r": s["avg_r"]})
+    rob = robustness(main["avg_r"], nb) if nb else None
     recon = None
     if live:
         start = min(t for t, _ in live)
@@ -367,9 +522,10 @@ def run(bars, rows, interval, rule, risk=None, cost=None, cost_src=None, repaint
         "indicator_from": with_rows[0]["datetime"], "tick": tick, "cost": cost, "cost_src": cost_src or "given",
         "fills": by_fill, "halves": half, "regimes": regimes(trades["next_open"], bars),
         "signals": len(events), "blocked": blocked, "repaint": repaint or "unchecked", "reconcile": recon,
-        "verdict": verdict(main, half, repaint, recon, pv),
+        "placebo": plc, "trials": tri, "robustness": rob,
+        "verdict": verdict(main, half, repaint, recon, pv, plc, tri, rob),
         "warnings": warnings(by_fill, half, repaint, recon, cost_src or "given",
-                             sum(a in ("buy", "sell") for _, a in events), blocked, pv),
+                             sum(a in ("buy", "sell") for _, a in events), blocked, pv, plc, tri, rob),
         "trades": sorted(trades["next_open"], key=lambda t: t["t0"], reverse=True)[:300],
         "equity": _equity(trades["next_open"]),
     }
@@ -391,13 +547,13 @@ def _equity(trades, points=400):
 SCAN_HOLD = 20        # bars: time exit when neither the stop nor the target was hit
 SCAN_K = 1.5          # stop = k x ATR(14) at the signal bar ...
 SCAN_TP_R = 2.0       # ... target = 2R  (the user's own stop / target replace both when given)
+SCAN_PLACEBO_RUNS = 100  # per signal; only signals that could still be promising pay for it
 
 
 def bootstrap_ci_alpha(xs, alpha, n=4000, seed=7):
     """Two-sided (1 - alpha) percentile bootstrap interval of the mean."""
     if len(xs) < 2:
         return None, None
-    import random
     rnd, k = random.Random(seed), len(xs)
     means = sorted(sum(rnd.choice(xs) for _ in range(k)) / k for _ in range(n))
     lo = means[max(0, int(alpha / 2 * n))]
@@ -450,10 +606,11 @@ def signal_trades(bars, rows, iv_s, col, side, cost, risk=None, pit=None, hold=S
     return trades_net(sigs, bars, iv_s, cost), blocked
 
 
-def scan(bars, rows, interval, plots, cost=None, cost_src=None, risk=None, pit=None):
+def scan(bars, rows, interval, plots, cost=None, cost_src=None, risk=None, pit=None, trials=None):
     """Every buy / sell signal plot of the script, tested alone on history and (when ``pit``) checked at the
     bar close. Intervals are widened for the number of signals tested (Bonferroni): with 30 signals one
-    of them looks good by luck alone at the usual 95%."""
+    of them looks good by luck alone at the usual 95%. ``trials(traded)``, given the [(col, side)] that traded,
+    returns the distinct variants of the family once these are added (earlier backtests / scans included)."""
     from .sigclass import classify
     iv_s = interval_seconds(interval) or 300
     bars = closed_bars(bars)
@@ -472,7 +629,9 @@ def scan(bars, rows, interval, plots, cost=None, cost_src=None, risk=None, pit=N
         tr, blocked = signal_trades(bars, rows, iv_s, p["col"], c["side"], cost, risk)
         runs.append((p, c, tr, blocked))
     # only signals that traded are tests; one that never fired cannot be lucky
-    alpha = 0.05 / max(1, sum(1 for *_, tr, _b in runs if tr))
+    traded = [(p["col"], c["side"]) for p, c, tr, _b in runs if tr]
+    k = max(len(traded), trials(traded) if trials else 0, 1)
+    alpha = 0.05 / k
     out = []
     for p, c, tr, blocked in runs:
         side, col = c["side"], p["col"]
@@ -480,6 +639,7 @@ def scan(bars, rows, interval, plots, cost=None, cost_src=None, risk=None, pit=N
         closed = [t["r"] for t in tr if t["reason"] != "open" and t["r"] is not None]
         s["ci_adj"] = list(bootstrap_ci_alpha(closed, alpha))
         half = halves(tr)
+        plc = placebo(tr, bars, iv_s, cost, runs=SCAN_PLACEBO_RUNS) if s["n"] >= MIN_TRADES and (s["avg_r"] or 0) > 0 else None
         ver = None
         if pit:
             rule = clean_rule({"long" if side == "buy" else "short": {"col": col}})
@@ -493,18 +653,19 @@ def scan(bars, rows, interval, plots, cost=None, cost_src=None, risk=None, pit=N
             v = "insufficient"
         elif (s["avg_r"] or 0) <= 0:
             v = "no_edge"
-        elif s["ci_adj"][0] is not None and s["ci_adj"][0] > 0 and all((h["avg_r"] or 0) > 0 for h in half):
+        elif (s["ci_adj"][0] is not None and s["ci_adj"][0] > 0 and all((h["avg_r"] or 0) > 0 for h in half)
+              and beats_placebo(plc, alpha)):
             v = "promising"
         else:
             v = "unproven"
         out.append({"col": col, "title": p.get("title") or p.get("id"), "text": p.get("text") or p.get("char") or "",
                     "kind": p.get("kind"), "side": side, "why": c["why"], "stats": s,
-                    "halves": [h["avg_r"] for h in half], "blocked": blocked, "verified": ver, "verdict": v})
+                    "halves": [h["avg_r"] for h in half], "blocked": blocked, "placebo": plc, "verified": ver, "verdict": v})
     order = {"promising": 0, "unproven": 1, "no_edge": 2, "insufficient": 3, "repaints": 4, "silent": 5}
     out.sort(key=lambda x: (order[x["verdict"]], -(x["stats"]["avg_r"] if x["stats"]["avg_r"] is not None else -9)))
     return {"interval": interval, "bars": len(bars), "from": bars[0]["datetime"], "to": bars[-1]["datetime"],
             "cost": cost, "cost_src": cost_src or "given", "tested": sum(1 for x in out if x["verdict"] != "silent"),
-            "candidates": len(cands), "alpha": round(alpha, 5),
+            "candidates": len(cands), "alpha": round(alpha, 6), "trials": k,
             "hold": SCAN_HOLD, "k_atr": SCAN_K, "tp_r": SCAN_TP_R, "own_risk": bool(risk and risk.get("sl_mode", "none") != "none"),
             "signals": out}
 

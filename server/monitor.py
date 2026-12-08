@@ -9,12 +9,17 @@ Once a day (at ``hour`` local time, while the app runs) or on demand:
               the average R above 0) or failed (average <= 0). Paper only: nothing is sent to MT5.
   3. health   the protocol canary, signals MT5 never answered, signals blocked for delayed data, and live
               alerts whose recent replay (server/sigstats) lost money over >= 10 trades (edge decay)
-  4. digest   a short text: shown in the app and sent to Telegram / Discord when they are set up
+  4. journal  every family's verdict with the gates it failed is appended to a JSONL file, and each run
+              scores the gates: trades on bars AFTER each decision, pooled by verdict (scorecard). If the
+              rejected families do as well forward as the candidates, the gates are not worth much.
+  5. digest   a short text: shown in the app and sent to Telegram / Discord when they are set up
 
 It never places orders or creates alerts by itself: turning a passed strategy into a signal is the user's call.
 """
 
+import json
 import logging
+import os
 import threading
 import time
 
@@ -28,10 +33,34 @@ FORWARD_MIN = 20
 DECAY_MIN = 10
 MAX_WATCH = 12
 LOG_KEEP = 30
+SCORE_GROUPS = ("candidate", "unproven", "reject", "insufficient")
 
 
 def key(symbol, interval, family=None):
     return f"{symbol}|{interval}" + (f"|{family}" if family else "")
+
+
+def read_journal(path):
+    if not path or not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue    # a line cut short by a crash
+    return out
+
+
+def decisions(rows):
+    """First decision of each (market, family, parameters, verdict): scoring starts when it was first made."""
+    first = {}
+    for r in rows:
+        k = (r["symbol"], r["interval"], r["family"], json.dumps(r["params"], sort_keys=True), r["verdict"])
+        if k not in first or r["since"] < first[k]["since"]:
+            first[k] = r
+    return list(first.values())
 
 
 def forward_status(stats):
@@ -45,10 +74,10 @@ def forward_status(stats):
 
 class Monitor:
     def __init__(self, store, fetch, canary_run, signal_items, notify, broadcast=None, clock=time.time,
-                 localtime=time.localtime):
+                 localtime=time.localtime, journal=None):
         self.store, self.fetch, self.canary_run = store, fetch, canary_run
         self.signal_items, self.notify, self.broadcast = signal_items, notify, broadcast or (lambda m: None)
-        self.clock, self.localtime = clock, localtime
+        self.clock, self.localtime, self.journal = clock, localtime, journal
         self.lock = threading.Lock()
         self.running = False
         d = store.data
@@ -60,6 +89,7 @@ class Monitor:
         d.setdefault("health", {})
         d.setdefault("log", [])
         d.setdefault("last_run", None)
+        d.setdefault("scorecard", None)
 
     # -- state for the UI
     def state(self):
@@ -100,7 +130,8 @@ class Monitor:
 
     def _run(self):
         d, now = self.store.data, self.clock()
-        events, errors = [], {}
+        events, errors, logged, scored = [], {}, [], {g: [] for g in SCORE_GROUPS}
+        past = decisions(read_journal(self.journal))
         try:
             costs = cost_by_root(self.signal_items())
         except Exception:
@@ -119,6 +150,21 @@ class Monitor:
                 continue
             res["at"] = now
             d["results"][k] = res
+            since = res["to"] + 2 * lab.interval_seconds(w["interval"])
+            for f in res["families"]:
+                logged.append({"at": now, "symbol": w["symbol"], "interval": w["interval"], "family": f["family"],
+                               "label": f["label"], "params": f["params"], "verdict": f["verdict"],
+                               "reasons": f.get("reasons", []),
+                               "why": [lab.reason_text(x) for x in f.get("reasons", [])], "oos": {x: f["oos"][x] for x in ("n", "avg_r", "ci")},
+                               "placebo": f.get("placebo"), "cost": res["cost"], "since": since})
+            for r in past:
+                if r["symbol"] == w["symbol"] and r["interval"] == w["interval"] and r["verdict"] in scored:
+                    try:
+                        tr = lab.forward_trades(bars, r["interval"], r["family"], r["params"], r["since"], r["cost"])
+                    except Exception as e:
+                        log.warning("score %s %s: %s", k, r["label"], e)
+                        continue
+                    scored[r["verdict"]].append(tr)
             for f in res["families"]:
                 fk = key(w["symbol"], w["interval"], f["family"])
                 fw = d["forward"].get(fk)
@@ -140,6 +186,10 @@ class Monitor:
                     fw["status"], fw["decided_at"] = status, now
                     events.append(f"{status.upper()} forward test {fw['symbol']} {fw['interval']}: {fw['label']} "
                                   f"({st['n']} trades, avg {st['avg_r']:+.2f}R)")
+        self._append_journal(logged)
+        d["scorecard"] = self._scorecard(past, scored, now)
+        d["tested"] = {"at": now, "families": len(logged),
+                       "by_verdict": {g: sum(r["verdict"] == g for r in logged) for g in SCORE_GROUPS}}
         d["health"] = self._health(now)
         d["last_run"], d["errors"] = now, errors
         digest = self._digest(events, errors, d["health"])
@@ -150,6 +200,29 @@ class Monitor:
         except Exception:
             log.exception("digest notify failed")
         return digest
+
+    def _append_journal(self, rows):
+        if not self.journal or not rows:
+            return
+        try:
+            with open(self.journal, "a", encoding="utf-8") as f:
+                for r in rows:
+                    f.write(json.dumps(r) + "\n")
+        except OSError:
+            log.exception("journal")
+
+    @staticmethod
+    def _scorecard(past, scored, now):
+        """Forward trades after each past decision, pooled by verdict."""
+        if not past:
+            return None
+        groups = {}
+        for g, runs in scored.items():
+            trades = [t for tr in runs for t in tr]
+            s = lab.summarize(trades)
+            groups[g] = {"decisions": len(runs), "n": s["n"], "avg_r": s["avg_r"], "win_rate": s["win_rate"],
+                         "ci": s["ci"], "open": sum(t["reason"] == "open" for t in trades)}
+        return {"at": now, "from": min(r["since"] for r in past), "groups": groups}
 
     def _health(self, now):
         h = {"canary": None, "problems": []}
@@ -194,6 +267,16 @@ class Monitor:
             avg = f"{st['avg_r']:+.2f}R" if st.get("avg_r") is not None else "-"
             lines.append(f"  {fw['status']}: {fw['symbol']} {fw['interval']} {fw['label']} - forward {st['n']} trades {avg}"
                          + (f", {fw['open']} open" if fw.get("open") else ""))
+        tested = d.get("tested")
+        if tested and tested["families"]:
+            bv = tested["by_verdict"]
+            lines.append(f"  tested {tested['families']}: " + ", ".join(f"{bv[g]} {g}" for g in SCORE_GROUPS if bv.get(g)))
+        sc = d.get("scorecard")
+        if sc:
+            parts = [f"{g} {s['n']} trades {s['avg_r']:+.2f}R" for g, s in sc["groups"].items()
+                     if s["n"] and s["avg_r"] is not None]
+            if parts:
+                lines.append("  scorecard (forward after each decision): " + " · ".join(parts))
         for k, e in errors.items():
             lines.append(f"  error {k}: {e}")
         lines += [f"! {p}" for p in health.get("problems", [])] or ["health OK"]

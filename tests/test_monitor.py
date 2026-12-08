@@ -7,7 +7,7 @@ import pytest
 
 from server import lab
 from server.core import JsonStore
-from server.monitor import Monitor, forward_status
+from server.monitor import Monitor, decisions, forward_status, read_journal
 from tests.test_lab import mk
 from tests.test_api import client  # noqa: F401  (fixture)
 
@@ -23,11 +23,11 @@ def trend_bars(n, seed=3):
     return mk(c)
 
 
-def make(tmp_path, bars, canary_ok=True, items=()):
+def make(tmp_path, bars, canary_ok=True, items=(), journal=None):
     sent, clock = [], {"t": 1e9}
     store = JsonStore(str(tmp_path / "lab.json"), {})
     m = Monitor(store, lambda s, iv, n: bars["v"], lambda: [{"check": "auth", "ok": canary_ok}],
-                lambda: list(items), sent.append, clock=lambda: clock["t"], localtime=time.gmtime)
+                lambda: list(items), sent.append, clock=lambda: clock["t"], localtime=time.gmtime, journal=journal)
     m.configure(watch=[{"symbol": "x:syn", "interval": "60"}])
     return m, sent, clock
 
@@ -56,6 +56,46 @@ def test_run_promotes_candidate_then_forward_tests_new_bars_only(tmp_path):
     fw = m.state()["forward"]["X:SYN|60|donchian"]
     assert fw["stats"]["n"] > 0 and fw["params"] == st["forward"]["X:SYN|60|donchian"]["params"]
     assert len(m.state()["log"]) == 2
+
+
+def test_journal_logs_every_verdict_with_reasons_then_scores_the_gates(tmp_path):
+    full = trend_bars(5000)
+    bars = {"v": full[:4000]}
+    path = tmp_path / "journal.jsonl"
+    m, _, clock = make(tmp_path, bars, journal=str(path))
+    m.run()
+    rows = read_journal(str(path))
+    fams = {r["family"] for r in rows}
+    assert len(rows) == len(lab.FAMILIES) and fams == set(lab.FAMILIES)
+    for r in rows:
+        assert r["since"] > full[3998]["datetime"] and r["symbol"] == "X:SYN"
+        assert (r["verdict"] == "candidate") == (r["reasons"] == [])      # every rejection says why
+    assert m.state()["scorecard"] is None                                 # nothing decided before this run
+    assert m.state()["tested"]["families"] == len(rows)
+    bars["v"] = full
+    clock["t"] += 86400
+    digest = m.run()
+    assert len(read_journal(str(path))) == 2 * len(rows)
+    sc = m.state()["scorecard"]
+    got = {g: s for g, s in sc["groups"].items() if s["decisions"]}
+    assert set(got) == {r["verdict"] for r in rows}
+    assert sum(s["n"] for s in got.values()) > 0 and "scorecard (forward after each decision)" in digest
+    # a line cut short by a crash is skipped, and the same decision twice is scored once
+    with open(path, "a") as f:
+        f.write('{"at": 1')
+    assert len(decisions(read_journal(str(path)))) == len(rows)
+
+
+def test_lab_reasons():
+    ok = {"n": 40, "avg_r": 0.3, "ci": [0.1, 0.5]}
+    assert lab.reasons(ok, ok) == [] and lab.verdict(ok, ok) == "candidate"
+    plc = {"real": 0.3, "avg_r": 0.28, "p": 0.4}
+    assert lab.verdict(ok, ok, plc) == "unproven"
+    assert [r["code"] for r in lab.reasons(ok, ok, plc)] == ["placebo"]
+    bad = {"n": 12, "avg_r": -0.2, "ci": [-0.6, 0.1]}
+    codes = [r["code"] for r in lab.reasons(bad, bad)]
+    assert codes == ["few_trades", "loses", "in_sample_loses"]
+    assert all(lab.reason_text(r) for r in lab.reasons(bad, bad) + lab.reasons(ok, ok, plc))
 
 
 def test_run_uses_measured_cost(tmp_path):

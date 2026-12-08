@@ -263,3 +263,125 @@ def test_repaint_for_rule_values_only_matter_when_the_rule_uses_them():
     assert pinebt.repaint_for_rule(check, rule, {"sl_mode": "plot", "sl": 6}) == "repaints"
     assert pinebt.repaint_for_rule({"verdict": "repaints"}, rule, None) == "repaints"
     assert pinebt.repaint_for_rule(None, rule, None) is None
+
+
+def _trend_market(n=1500, drift=0.6, seed=3):
+    rnd = random.Random(seed)
+    c = [1000.0]
+    for _ in range(n):
+        c.append(c[-1] + drift + rnd.gauss(0, 2))
+    return mk(c, spread=1.0), c
+
+
+def test_placebo_rejects_a_random_signal_in_an_uptrend():
+    """Any long wins in a steady uptrend: positive R, interval above 0, both halves agree - but random entries
+    with the same exits do as well, so the signal itself has no edge."""
+    bars, _ = _trend_market()
+    rnd = random.Random(8)
+    rows = rows_for(bars, {i for i in range(len(bars)) if rnd.random() < 0.08})
+    risk = {"sl_mode": "points", "sl": 6, "tp_mode": "r", "tp": 2}
+    out = pinebt.run(bars, rows, "60", pinebt.clean_rule(LONG), risk, cost=0.25, repaint="clean")
+    s, plc = out["fills"]["next_open"], out["placebo"]
+    assert s["avg_r"] > 0 and s["ci"][0] > 0
+    assert plc["avg_r"] > 0 and plc["p"] > pinebt.PLACEBO_P
+    assert out["verdict"] == "unproven"
+    assert any(w["code"] == "placebo" for w in out["warnings"])
+
+
+def test_placebo_passes_a_signal_that_knows_the_future():
+    bars, c = _trend_market(drift=0.0, seed=4)
+    sig = {i for i in range(len(c) - 8) if c[i + 6] - c[i + 1] > 6 and i % 3 == 0}
+    risk = {"sl_mode": "points", "sl": 6, "tp_mode": "r", "tp": 1}
+    out = pinebt.run(bars, rows_for(bars, sig), "60", pinebt.clean_rule(LONG), risk, cost=0.25, repaint="clean")
+    plc = out["placebo"]
+    assert plc["p"] < 0.001 and plc["real"] > plc["p95"]
+    assert out["verdict"] == "promising" and not any(w["code"] == "placebo" for w in out["warnings"])
+
+
+def test_placebo_is_deterministic_and_needs_trades():
+    bars, _ = _trend_market(400)
+    rows = rows_for(bars, set(range(10, 390, 9)))
+    risk = {"sl_mode": "points", "sl": 6, "tp_mode": "r", "tp": 2}
+    a = pinebt.run(bars, rows, "60", pinebt.clean_rule(LONG), risk, cost=0.25)["placebo"]
+    b = pinebt.run(bars, rows, "60", pinebt.clean_rule(LONG), risk, cost=0.25)["placebo"]
+    assert a == b and a["runs"] == pinebt.PLACEBO_RUNS
+    assert pinebt.placebo([], bars, IV, 0.0) is None
+
+
+def test_many_tries_turn_a_promising_result_into_unproven():
+    bars, c = _trend_market(3000, drift=0.0, seed=4)
+    rnd = random.Random(9)
+    sig = {i for i in range(len(c) - 8) if (c[i + 6] - c[i + 1] > 6 and rnd.random() < 0.2) or rnd.random() < 0.03}
+    risk = {"sl_mode": "points", "sl": 6, "tp_mode": "r", "tp": 1}
+    args = (bars, rows_for(bars, sig), "60", pinebt.clean_rule(LONG), risk)
+    one = pinebt.run(*args, cost=0.25, repaint="clean")
+    many = pinebt.run(*args, cost=0.25, repaint="clean", trials=40)
+    assert one["verdict"] == "promising" and one["trials"] == {"k": 1, "alpha": 0.05, "ci": None}
+    assert many["verdict"] == "unproven" and many["trials"]["k"] == 40
+    lo, hi = many["trials"]["ci"]
+    assert lo < one["fills"]["next_open"]["ci"][0] and hi > one["fills"]["next_open"]["ci"][1]
+    w = [x for x in many["warnings"] if x["code"] == "trials"]
+    assert len(w) == 1 and w[0]["k"] == 40
+
+
+def test_scan_counts_earlier_tries():
+    rnd = random.Random(11)
+    c = [1000.0]
+    for _ in range(2000):
+        c.append(c[-1] + rnd.gauss(0, 2))
+    bars = mk(c, spread=1.0)
+    rows = {int(b["datetime"]): [b["datetime"], 1.0 if rnd.random() < 0.05 else NA] for b in bars}
+    plots = [{"col": 1, "kind": "shape", "title": "Buy"}]
+    seen = []
+    out = pinebt.scan(bars, rows, "60", plots, cost=0.25, trials=lambda traded: seen.append(traded) or 25)
+    assert seen == [[(1, "buy")]] and out["trials"] == 25 and out["alpha"] == 0.002
+
+
+def test_exit_neighbours_grid():
+    nb = pinebt.exit_neighbours({"sl_mode": "points", "sl": 10, "tp_mode": "r", "tp": 2})
+    assert len(nb) == 8 and {x["risk"]["sl"] for x in nb} == {8, 10, 12} and {x["risk"]["tp"] for x in nb} == {1.6, 2, 2.4}
+    only_tp = pinebt.exit_neighbours({"sl_mode": "plot", "sl": 3, "tp_mode": "points", "tp": 5})
+    assert len(only_tp) == 2 and all(x["risk"]["sl"] == 3 for x in only_tp)
+    assert pinebt.exit_neighbours(None) == []
+
+
+def test_input_neighbours():
+    meta = [{"id": "in_0", "name": "Length", "type": "integer", "value": 14, "min": 1},
+            {"id": "in_1", "name": "Mult", "type": "float", "value": 2.0, "step": 0.1},
+            {"id": "in_2", "name": "Show", "type": "bool", "value": True},
+            {"id": "in_3", "name": "Mode", "type": "integer", "value": 1, "options": [1, 2]},
+            {"id": "in_4", "name": "Fast", "type": "integer", "value": 2, "min": 2},
+            {"id": "in_5", "name": "Zero", "type": "float", "value": 0.0}]
+    nb = pinebt.input_neighbours(meta, {"in_0": 20})
+    got = [(x["id"], x["inputs"][x["id"]]) for x in nb]
+    assert got == [("in_0", 16), ("in_0", 24), ("in_1", 1.6), ("in_1", 2.4), ("in_4", 3)]
+    assert all(x["inputs"]["in_0"] == 20 for x in nb if x["id"] != "in_0")      # the user's value is kept
+    assert len(pinebt.input_neighbours(meta, {}, limit=1)) == 2
+
+
+def test_robustness_summary():
+    E = lambda r, n=40: {"kind": "exit", "avg_r": r, "n": n}          # noqa: E731
+    I = lambda r, n=40: {"kind": "input", "avg_r": r, "n": n}         # noqa: E731
+    r = pinebt.robustness(0.3, [E(0.3), E(0.25), E(-0.1), E(None, 0)])
+    assert r["tested"] == 3 and r["share_positive"] == 0.667 and r["median_avg_r"] == 0.25 and not r["fragile"]
+    assert pinebt.robustness(0.3, [E(0.05), E(0.1)])["fragile"]                     # lone peak
+    assert pinebt.robustness(0.3, [E(-0.1), E(0.4)])["fragile"]                     # half lose
+    r = pinebt.robustness(0.3, [E(0.3)] * 8 + [I(-0.1), I(-0.2)])                   # good exits do not hide bad inputs
+    assert r["fragile"] and r["worst"] == "input" and r["share_positive"] == 0.0
+
+
+def test_lone_peak_is_not_promising():
+    bars, c = _trend_market(3000, drift=0.0, seed=5)
+    sig = {i for i in range(len(c) - 8) if c[i + 6] - c[i + 1] > 6 and i % 3 == 0}
+    risk = {"sl_mode": "points", "sl": 6, "tp_mode": "r", "tp": 1}
+    rnd = random.Random(1)
+    noise = [{"label": f"Length {k}", "id": "in_0", "bars": bars,
+              "rows": rows_for(bars, {i for i in range(len(bars)) if rnd.random() < 0.05})} for k in range(4)]
+    args = (bars, rows_for(bars, sig), "60", pinebt.clean_rule(LONG), risk)
+    plain = pinebt.run(*args, cost=0.25, repaint="clean")
+    assert plain["verdict"] == "promising" and plain["robustness"]["tested"] == 8 and not plain["robustness"]["fragile"]
+    out = pinebt.run(*args, cost=0.25, repaint="clean", input_runs=noise + [{"label": "x", "id": "in_1", "error": "timeout"}])
+    rob = out["robustness"]
+    assert rob["tested"] == 12 and rob["fragile"] and out["verdict"] == "unproven"
+    assert any(w["code"] == "fragile" for w in out["warnings"])
+    assert [x for x in rob["neighbours"] if x.get("error")][0]["avg_r"] is None
